@@ -1,0 +1,46 @@
+# Python 虚拟环境与编译产物
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# 数据库与本地运行数据（严禁提交个人业务数据）
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.park-studio/
+chrome-profile/
+cookies*.json
+*.log
+
+# 本地敏感配置与环境变量
+.env
+.env.*
+config.yaml
+*.pem
+*.key
+
+# 本地视频工程与大媒体文件
+projects/
+*.mp4
+*.mov
+*.mkv
+*.m4v
+*.wav
+*.mp3
+
+# Agent 交接过程文件、IDE 与系统杂项
+.agent/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

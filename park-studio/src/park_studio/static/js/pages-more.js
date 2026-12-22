@@ -1414,16 +1414,15 @@
         </div>
         <div class="acts">
           <a class="btn" href="#ops-avatar">${PS.icon('spark', 'sm')}AI 分身控制台</a>
-          ${commentApiOk
-            ? `<button class="btn primary" id="btnSyncComments">${PS.icon('check', 'sm')}扫描抖音评论</button>`
-            : `<button class="btn primary" id="btnOpenCreatorComment">${PS.icon('check', 'sm')}打开抖音评论管理 ↗</button>`}
+          <button class="btn" id="btnOpenCreatorComment">打开抖音评论管理 ↗</button>
+          <button class="btn primary" id="btnSyncComments">${PS.icon('check', 'sm')}扫描抖音评论</button>
         </div>
       </div>
 
       ${!commentApiOk ? `<div class="card" style="padding:10px 14px;border-left:3px solid var(--accent)">
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <b style="font-size:13px">抖音官方 CLI（v1.0.11）已下线评论读写接口</b>
-          <span class="sub">现有 ${f.scannedComments || 0} 条评论情报与话术库完整保留 · 点击每条右侧「复制回复」后在专用 Chrome 的抖音评论管理页粘贴，再点「已回」即可继续闭环复盘。</span>
+          <b style="font-size:13px">已切换专用 Chrome CDP 扫描抖音评论</b>
+          <span class="sub">点右上角「扫描抖音评论」自动拉取近期作品评论并同步给「复盘 → 反推选题」；官方 CLI 回评接口已下线，回复请点每条右侧「复制回复」后在抖音评论管理页粘贴并点「已回」。</span>
         </div>
       </div>` : (!dyReady ? `<div class="ps-err-banner warn" style="padding:10px 14px">
         <div class="row" style="gap:8px;flex-wrap:wrap">
@@ -1565,6 +1564,7 @@
               <button class="${opsFilter === 'done' ? 'on' : ''}" data-of="done">已回复</button>
               <button class="${opsFilter === 'all' ? 'on' : ''}" data-of="all">全部 (${leads.length})</button>
             </div>
+            ${filteredLeads.length ? `<button class="btn primary s" id="btnOpsReverseTopics">${PS.icon('spark', 'sm')}从当前评论反推 10 选题 (${Math.min(filteredLeads.length, 30)})</button>` : ''}
             ${(commentApiOk && pendingInView.length) ? `<button class="btn primary s" id="btnBatchReply" ${!dyReady ? 'disabled' : ''}>⚡ 一键自动回复 (${Math.min(pendingInView.length, 40)})</button>` : ''}
           </div>
         </div>
@@ -1678,7 +1678,7 @@
       const btn = main.querySelector('#btnSyncComments');
       btn.disabled = true; btn.textContent = '扫描中…';
       try {
-        const res = await PS.api('POST', '/api/ops/comments/sync', { limitWorks: 8, pageSize: 30 });
+        const res = await PS.api('POST', '/api/ops/comments/sync', { limitWorks: 10, pageSize: 30, transport: commentApiOk ? 'auto' : 'cdp' });
         if (!res.ok) {
           PS.toast(res.error || '扫描失败', 'warn');
         } else {
@@ -1690,6 +1690,76 @@
         PS.toast(err.message || '扫描评论失败', 'warn');
       } finally {
         PS.pages.ops();
+      }
+    });
+
+    main.querySelector('#btnOpsReverseTopics')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      const picked = filteredLeads.slice(0, 30);
+      if (!picked.length) return PS.toast('当前筛选下没有评论', 'warn');
+      const old = btn.innerHTML;
+      btn.disabled = true; btn.textContent = 'AI 正在从评论反推 10 选题…';
+      try {
+        const clusterLabel = opsCluster ? ((intel.clusters || []).find(c => c.id === opsCluster)?.label || opsCluster) : '';
+        const ctxTitle = clusterLabel
+          ? `评论区聚类「${clusterLabel}」痛点反推`
+          : `抖音评论区（${opsFilter === 'high_intent' ? '高意向' : opsFilter === 'question' ? '痛点提问' : '全部'}）反推`;
+        const selectedComments = picked.map(l => `[${l.intentTag || l.intent || '评论'} · 赞${l.diggCount || 0} · 《${(l.workTitle || '').slice(0, 18)}》] @${l.authorName}: ${l.text}`);
+        const res = await PS.api('POST', '/api/review/next-topics', {
+          title: ctxTitle,
+          platform: 'douyin',
+          count: 10,
+          selected_comments: selectedComments,
+        });
+        const list = res.topics || [];
+        PS.modal({
+          title: `评论区反推 ${list.length} 个选题（基于 ${selectedComments.length} 条真实评论）`,
+          wide: true,
+          body: `<div class="stack tight" style="max-height:64vh;overflow-y:auto;padding-right:4px">
+            ${list.map((it, i) => `<div class="card stack tight" style="background:var(--sunk);border:0;padding:12px 14px">
+              <div class="row" style="gap:8px">
+                <span class="pill accent">选题 #${i + 1}</span>
+                <b style="font-size:14px">${PS.esc(it.title)}</b>
+                <span class="grow"></span>
+                <button type="button" class="btn primary s" data-ops-add-next="${i}">+ 加入选题池</button>
+              </div>
+              ${it.comment_ref ? `<div style="font-size:12px;color:var(--accent)"><b>💬 评论区来源：</b>${PS.esc(it.comment_ref)}</div>` : ''}
+              ${it.angle ? `<div class="sub" style="font-size:12.5px"><b>切入角度：</b>${PS.esc(it.angle)}</div>` : ''}
+              ${it.hook ? `<blockquote style="margin:4px 0 0;padding:7px 10px;border-left:3px solid var(--accent);background:var(--surface);border-radius:6px;font-size:13px">“${PS.esc(it.hook)}”</blockquote>` : ''}
+            </div>`).join('')}
+          </div>`,
+          foot: `<button class="btn" data-close>关闭</button><button class="btn primary" id="opsAddAllNextBtn">全部加入选题池（${list.length} 条）</button>`,
+          onOpen(mb, close) {
+            const addOne = async item => {
+              const bodyTxt = [
+                item.comment_ref ? `## 评论区痛点来源\n${item.comment_ref}` : '',
+                item.hook ? `## 开场钩子\n${item.hook}` : '',
+                item.angle ? `## 切入角度\n${item.angle}` : '',
+                `反推来源：${ctxTitle}`,
+              ].filter(Boolean).join('\n\n');
+              const created = await PS.api('POST', '/api/topics', { title: item.title, source_ref: '评论雷达AI反推', body: bodyTxt });
+              PS.S.topics.unshift(created);
+              PS.save();
+            };
+            mb.querySelectorAll('[data-ops-add-next]').forEach(b => b.onclick = async () => {
+              const item = list[+b.dataset.opsAddNext];
+              if (!item) return;
+              b.disabled = true; b.textContent = '已加入 ✓';
+              await addOne(item);
+              PS.toast(`已加入选题池：${item.title.slice(0, 18)} ✓`, 'good');
+            });
+            mb.querySelector('#opsAddAllNextBtn').onclick = async () => {
+              for (const item of list) await addOne(item);
+              close();
+              PS.toast(`已将 ${list.length} 个选题全部加入「选题池」 ✓`, 'good');
+              location.hash = '#pool';
+            };
+          },
+        });
+      } catch (err) {
+        PS.toast(err.message || '评论反推选题失败', 'warn');
+      } finally {
+        btn.disabled = false; btn.innerHTML = old;
       }
     });
 

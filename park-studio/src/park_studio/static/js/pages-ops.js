@@ -1053,7 +1053,7 @@
                 <div class="row" style="gap:6px;flex-wrap:wrap">
                   <button type="button" class="btn s" id="mergeEpBtn">合并其他期次到此期</button>
                   ${an.hasManualOverrides ? '<button type="button" class="btn s" id="resetMergeBtn">恢复自动归并</button>' : ''}
-                  <button type="button" class="btn primary s" data-next-ep="${PS.esc(cur.title)}" data-next-views="${cur.views || 0}">${PS.icon('spark', 'sm')}爆款反推下期 3 选题</button>
+                  <button type="button" class="btn primary s" data-next-ep="${PS.esc(cur.title)}" data-next-views="${cur.views || 0}">${PS.icon('spark', 'sm')}爆款反推下期 10 选题</button>
                 </div>
               </div>
 
@@ -1367,56 +1367,152 @@
 
     const openNextTopicsFlow = async (btn, payload) => {
       const old = btn.innerHTML;
-      btn.disabled = true; btn.textContent = 'AI 反推中…';
+      btn.disabled = true; btn.textContent = '加载评论区…';
+      let comments = [];
       try {
-        const res = await PS.api('POST', '/api/review/next-topics', payload);
-        const list = res.topics || [];
-        PS.modal({
-          title: `爆款反推下期 3 个续集选题（基于：${payload.title.slice(0, 22)}）`,
-          wide: true,
-          body: `<div class="stack tight">${list.map((it, i) => `<div class="card stack tight" style="background:var(--sunk);border:0;padding:12px 14px">
-            <div class="row" style="gap:8px">
-              <span class="pill accent">续集 #${i + 1}</span>
-              <b style="font-size:14px">${PS.esc(it.title)}</b>
-              <span class="grow"></span>
-              <button type="button" class="btn primary s" data-add-next="${i}">+ 加入选题池</button>
-            </div>
-            ${it.angle ? `<div class="sub" style="font-size:12.5px"><b>切入角度：</b>${PS.esc(it.angle)}</div>` : ''}
-            ${it.hook ? `<blockquote style="margin:4px 0 0;padding:7px 10px;border-left:3px solid var(--accent);background:var(--surface);border-radius:6px;font-size:13px">“${PS.esc(it.hook)}”</blockquote>` : ''}
-          </div>`).join('')}</div>`,
-          foot: `<button class="btn" data-close>关闭</button><button class="btn primary" id="addAllNextBtn">全部加入选题池</button>`,
-          onOpen(mb, close) {
-            const addOne = async item => {
-              const bodyTxt = [item.hook ? `## 开场钩子\n${item.hook}` : '', item.angle ? `## 切入角度\n${item.angle}` : '', `反推自爆款：${payload.title}`].filter(Boolean).join('\n\n');
-              const created = await PS.api('POST', '/api/topics', { title: item.title, source_ref: '复盘爆款反推', body: bodyTxt });
-              PS.S.topics.unshift(created);
-              PS.save();
-            };
-            mb.querySelectorAll('[data-add-next]').forEach(b => b.onclick = async () => {
-              const item = list[+b.dataset.addNext];
-              if (!item) return;
-              b.disabled = true; b.textContent = '已加入 ✓';
-              await addOne(item);
-              PS.toast(`已加入选题池：${item.title.slice(0, 18)} ✓`, 'good');
-            });
-            mb.querySelector('#addAllNextBtn').onclick = async () => {
-              for (const item of list) await addOne(item);
-              close();
-              PS.toast(`已将 ${list.length} 个续集选题全部加入「选题池」 ✓`, 'good');
-              location.hash = '#pool';
-            };
-          },
-        });
+        const q = new URLSearchParams({ title: payload.title || '', work_id: payload.work_id || '', limit: '40' });
+        const cr = await PS.api('GET', `/api/review/work-comments?${q.toString()}`);
+        comments = cr.comments || [];
       } catch (err) {
-        PS.toast(err.message || '反推失败', 'warn');
+        comments = [];
       } finally {
         btn.disabled = false; btn.innerHTML = old;
       }
+
+      const intentCls = it => it.intent === 'high_intent' ? 'hot' : (it.intent === 'question' ? 'accent' : '');
+      PS.modal({
+        title: `从评论区反推 10 个选题 · ${payload.title.slice(0, 24)}`,
+        wide: true,
+        body: `<div id="ntStepPick" class="stack tight">
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+            <span class="pill ${comments.length ? 'good' : ''}">${comments.length ? `已加载 ${comments.length} 条真实评论` : '暂无已同步评论'}</span>
+            <span class="sub" style="font-size:12px">${comments.length ? '勾选你最想回应的评论区提问/观点，再点击下方按钮生成 10 个选题' : '可先去「运营 → 评论雷达」点「扫描抖音评论」，或直接在下方粘贴几条评论'}</span>
+            <span class="grow"></span>
+            ${comments.length ? '<button type="button" class="btn ghost s" id="ntSelAll">全选</button><button type="button" class="btn ghost s" id="ntSelNone">全不选</button>' : ''}
+          </div>
+          ${comments.length ? `<div class="stack tight" style="max-height:36vh;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--sunk)">
+            ${comments.map((c, idx) => `<label class="row" style="gap:8px;align-items:flex-start;padding:6px 4px;border-bottom:1px solid var(--line-soft);cursor:pointer">
+              <input type="checkbox" data-nt-ck="${idx}" checked style="margin-top:3px;accent-color:var(--accent)">
+              <div class="grow" style="font-size:12.5px;line-height:1.5">
+                <div class="row" style="gap:6px;flex-wrap:wrap">
+                  <b>@${PS.esc(c.authorName)}</b>
+                  <span class="pill ${intentCls(c)}" style="font-size:10.5px;padding:0 6px">${PS.esc(c.intentTag || '评论')}</span>
+                  ${c.diggCount ? `<span class="sub" style="font-size:11px">👍 ${c.diggCount}</span>` : ''}
+                </div>
+                <div style="color:var(--ink);margin-top:2px">${PS.esc(c.text)}</div>
+              </div>
+            </label>`).join('')}
+          </div>` : ''}
+          <div>
+            <label class="sub" style="display:block;margin-bottom:4px;font-size:12px">补充/粘贴其他评论或痛点（可选，每行一条；小红书/B站/视频号评论也可贴这里）</label>
+            <textarea id="ntExtraComments" rows="2" placeholder="例如：Windows 没显卡怎么跑？&#10;能不能出一期手把手配置教程？"></textarea>
+          </div>
+        </div>
+        <div id="ntStepResult" class="stack tight" hidden></div>`,
+        foot: `<button class="btn" data-close>关闭</button><button class="btn" id="ntBackBtn" hidden>← 返回重选评论</button><button class="btn primary" id="ntGenBtn">${PS.icon('spark', 'sm')}基于选中评论反推 10 个选题</button><button class="btn primary" id="addAllNextBtn" hidden>全部加入选题池</button>`,
+        onOpen(mb, close) {
+          const stepPick = mb.querySelector('#ntStepPick');
+          const stepRes = mb.querySelector('#ntStepResult');
+          const genBtn = mb.querySelector('#ntGenBtn');
+          const backBtn = mb.querySelector('#ntBackBtn');
+          const addAllBtn = mb.querySelector('#addAllNextBtn');
+          let lastList = [];
+
+          mb.querySelector('#ntSelAll')?.addEventListener('click', () => {
+            mb.querySelectorAll('[data-nt-ck]').forEach(el => { el.checked = true; });
+          });
+          mb.querySelector('#ntSelNone')?.addEventListener('click', () => {
+            mb.querySelectorAll('[data-nt-ck]').forEach(el => { el.checked = false; });
+          });
+
+          backBtn.onclick = () => {
+            stepRes.hidden = true;
+            stepPick.hidden = false;
+            backBtn.hidden = true;
+            addAllBtn.hidden = true;
+            genBtn.hidden = false;
+          };
+
+          const addOne = async item => {
+            const bodyTxt = [
+              item.comment_ref ? `## 评论区痛点来源\n${item.comment_ref}` : '',
+              item.hook ? `## 开场钩子\n${item.hook}` : '',
+              item.angle ? `## 切入角度\n${item.angle}` : '',
+              `反推自爆款：${payload.title}`,
+            ].filter(Boolean).join('\n\n');
+            const created = await PS.api('POST', '/api/topics', { title: item.title, source_ref: '复盘评论反推', body: bodyTxt });
+            PS.S.topics.unshift(created);
+            PS.save();
+          };
+
+          genBtn.onclick = async () => {
+            const selected = [];
+            mb.querySelectorAll('[data-nt-ck]:checked').forEach(el => {
+              const c = comments[+el.dataset.ntCk];
+              if (c) selected.push(`[${c.intentTag || '评论'} · 赞${c.diggCount || 0}] @${c.authorName}: ${c.text}`);
+            });
+            const extra = (mb.querySelector('#ntExtraComments')?.value || '').trim();
+            const oldTxt = genBtn.innerHTML;
+            genBtn.disabled = true; genBtn.textContent = 'AI 正在结合评论反推 10 个选题…';
+            try {
+              const res = await PS.api('POST', '/api/review/next-topics', {
+                ...payload,
+                count: 10,
+                selected_comments: selected,
+                extra_comments: extra,
+              });
+              lastList = res.topics || [];
+              const cCount = Number(res.commentCount || 0);
+              stepRes.innerHTML = `<div class="stack tight" style="max-height:60vh;overflow-y:auto;padding-right:4px">
+                <div class="row" style="gap:8px;padding:8px 12px;border-radius:8px;background:${cCount ? 'rgba(46,204,113,.1)' : 'var(--sunk)'};font-size:12.5px">
+                  <span class="pill ${cCount ? 'good' : ''}">${cCount ? `已结合 ${cCount} 条选中评论` : '基于标题反推'}</span>
+                  <span class="sub">共产出 ${lastList.length} 个选题 · 点右侧直接加入选题池</span>
+                </div>
+                ${lastList.map((it, i) => `<div class="card stack tight" style="background:var(--sunk);border:0;padding:12px 14px">
+                  <div class="row" style="gap:8px">
+                    <span class="pill accent">选题 #${i + 1}</span>
+                    <b style="font-size:14px">${PS.esc(it.title)}</b>
+                    <span class="grow"></span>
+                    <button type="button" class="btn primary s" data-add-next="${i}">+ 加入选题池</button>
+                  </div>
+                  ${it.comment_ref ? `<div style="font-size:12px;color:var(--accent)"><b>💬 评论区来源：</b>${PS.esc(it.comment_ref)}</div>` : ''}
+                  ${it.angle ? `<div class="sub" style="font-size:12.5px"><b>切入角度：</b>${PS.esc(it.angle)}</div>` : ''}
+                  ${it.hook ? `<blockquote style="margin:4px 0 0;padding:7px 10px;border-left:3px solid var(--accent);background:var(--surface);border-radius:6px;font-size:13px">“${PS.esc(it.hook)}”</blockquote>` : ''}
+                </div>`).join('')}
+              </div>`;
+              stepRes.querySelectorAll('[data-add-next]').forEach(b => b.onclick = async () => {
+                const item = lastList[+b.dataset.addNext];
+                if (!item) return;
+                b.disabled = true; b.textContent = '已加入 ✓';
+                await addOne(item);
+                PS.toast(`已加入选题池：${item.title.slice(0, 18)} ✓`, 'good');
+              });
+              stepPick.hidden = true;
+              stepRes.hidden = false;
+              genBtn.hidden = true;
+              backBtn.hidden = false;
+              addAllBtn.hidden = false;
+              addAllBtn.textContent = `全部加入选题池（${lastList.length} 条）`;
+            } catch (err) {
+              PS.toast(err.message || '反推失败', 'warn');
+            } finally {
+              genBtn.disabled = false; genBtn.innerHTML = oldTxt;
+            }
+          };
+
+          addAllBtn.onclick = async () => {
+            for (const item of lastList) await addOne(item);
+            close();
+            PS.toast(`已将 ${lastList.length} 个选题全部加入「选题池」 ✓`, 'good');
+            location.hash = '#pool';
+          };
+        },
+      });
     };
     main.querySelectorAll('[data-next-idx]').forEach(b => b.onclick = () => {
       const w = sortedDy[+b.dataset.nextIdx];
       if (!w) return;
-      openNextTopicsFlow(b, { title: w.title, views: w.views || 0, multiple: w.mult || 0, platform: 'douyin' });
+      openNextTopicsFlow(b, { title: w.title, work_id: w.work_id || '', views: w.views || 0, multiple: w.mult || 0, platform: 'douyin' });
     });
     main.querySelectorAll('[data-next-ep]').forEach(b => b.onclick = () => {
       openNextTopicsFlow(b, { title: b.dataset.nextEp, views: +(b.dataset.nextViews || 0), multiple: 0, platform: 'all' });

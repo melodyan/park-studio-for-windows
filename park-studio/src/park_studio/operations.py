@@ -380,6 +380,254 @@ def batch_reply_leads(
     }
 
 
+def _upsert_synced_comments(
+    conn: sqlite3.Connection,
+    *,
+    work_items: list[tuple[str, str, list[dict[str, Any]]]],
+    errors: list[str],
+    transport: str,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    now_iso = db.now_iso()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    synced = 0
+    high_intent_new = 0
+
+    for wid, wtitle, comments in work_items:
+        for cm in comments:
+            cid = str(cm.get("comment_id") or "").strip()
+            text = str(cm.get("text") or "").strip()
+            if not cid or not text:
+                continue
+            cls = classify_comment(text)
+            draft = build_compliant_draft(cls["tag"], cls["templateKey"])
+            existed = conn.execute(
+                "SELECT status, draft_reply, template_key FROM comment_leads WHERE platform='douyin' AND work_id=? AND comment_id=?",
+                (wid, cid),
+            ).fetchone()
+            if existed:
+                conn.execute(
+                    """UPDATE comment_leads
+                       SET work_title=?, author_name=?, text=?, digg_count=?, reply_count=?,
+                           comment_ts=?, intent=?, intent_tag=?, intent_score=?, collected_at=?, updated_at=?
+                       WHERE platform='douyin' AND work_id=? AND comment_id=?""",
+                    (
+                        wtitle, str(cm.get("nickname") or "抖音网友"), text,
+                        int(cm.get("digg_count") or 0), int(cm.get("reply_count") or 0),
+                        int(cm.get("create_time") or 0), cls["intent"], cls["tag"], int(cls["score"]),
+                        now_iso, now_iso, wid, cid,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO comment_leads(
+                         platform, work_id, comment_id, work_title, author_name, text,
+                         digg_count, reply_count, comment_ts, intent, intent_tag, intent_score,
+                         status, draft_reply, template_key, collected_at, updated_at
+                       ) VALUES ('douyin',?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)""",
+                    (
+                        wid, cid, wtitle, str(cm.get("nickname") or "抖音网友"), text,
+                        int(cm.get("digg_count") or 0), int(cm.get("reply_count") or 0),
+                        int(cm.get("create_time") or 0),
+                        cls["intent"], cls["tag"], int(cls["score"]),
+                        draft, cls["templateKey"], now_iso, now_iso,
+                    ),
+                )
+                if cls["intent"] == "high_intent":
+                    high_intent_new += 1
+            synced += 1
+
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('ops_last_comment_sync', ?)", (now_str,))
+    if high_intent_new > 0:
+        dedup = f"ops_high_intent:{now_str[:13]}"
+        conn.execute(
+            """INSERT INTO inbox_items(dedup_key, kind, severity, title, body, route, payload_json, status, created_at, updated_at)
+               VALUES (?, 'ops_lead', 'high', ?, ?, '#ops', ?, 'unread', ?, ?)
+               ON CONFLICT(dedup_key) DO UPDATE SET title=excluded.title, body=excluded.body, updated_at=excluded.updated_at""",
+            (
+                dedup,
+                f"抖音评论区发现 {high_intent_new} 位新高意向潜客",
+                "已为你生成合规站内私信引导草稿，前往「运营 → 评论雷达」一键确认回复并记入客户。",
+                json.dumps({"highIntentNew": high_intent_new, "synced": synced}, ensure_ascii=False),
+                now_iso,
+                now_iso,
+            ),
+        )
+    db.log_event(
+        conn,
+        "运营",
+        f"抖音({transport})",
+        "评论商机扫描",
+        f"扫描 {len(work_items)} 条作品 · {synced} 条评论 · 新增 {high_intent_new} 高意向",
+    )
+    conn.commit()
+    return {
+        "ok": True,
+        "transport": transport,
+        "worksScanned": len(work_items),
+        "synced": synced,
+        "highIntentNew": high_intent_new,
+        "errors": errors,
+        "lastSyncAt": now_str,
+        "overview": build_ops_overview(conn, cfg),
+    }
+
+
+async def sync_douyin_comments_cdp(
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any] | None = None,
+    *,
+    limit_works: int = 10,
+    page_size: int = 30,
+) -> dict[str, Any]:
+    """通过专用 Chrome CDP 从抖音创作者中心评论页拉取近期作品的真实评论（官方 CLI 下线后的原生回退）。"""
+    import asyncio
+    from . import cdp, metrics
+
+    cfg = cfg or config.load_config()
+    want_works = max(1, min(20, int(limit_works or 10)))
+    want_per_work = max(5, min(60, int(page_size or 30)))
+
+    try:
+        st = cdp.ensure_chrome(cfg, foreground=False)
+    except Exception as exc:
+        return {"ok": False, "transport": "cdp", "synced": 0, "highIntentNew": 0, "error": f"专用 Chrome 启动失败：{exc}"}
+
+    work_rows = conn.execute(
+        "SELECT work_id, title FROM platform_works WHERE platform='douyin' ORDER BY published_ts DESC, collected_at DESC LIMIT ?",
+        (want_works,),
+    ).fetchall()
+    targets: list[tuple[str, str]] = [
+        (str(r["work_id"]), str(r["title"] or r["work_id"]))
+        for r in work_rows
+        if str(r["work_id"]).isdigit()
+    ]
+
+    fetched_works: list[dict[str, Any]] = []
+    collected_by_work: list[tuple[str, str, list[dict[str, Any]]]] = []
+    errors: list[str] = []
+    login_required = False
+
+    async with cdp.CDPClient(st["ws_url"], cmd_timeout=25.0) as client:
+        async def fn(sid: str, _tid: str) -> None:
+            nonlocal targets, login_required
+            # 等待进入 creator.douyin.com 并让页面签名脚本初始化
+            for _ in range(25):
+                href = str(await client.evaluate(sid, "location.href") or "")
+                if "douyin.com" in href:
+                    break
+                await asyncio.sleep(0.4)
+            await asyncio.sleep(3.0)
+            href = str(await client.evaluate(sid, "location.href") or "")
+            if any(k in href.lower() for k in ("login", "passport")):
+                login_required = True
+                return
+
+            # 若库里暂无抖音作品，顺手从创作者后台拉取近期作品列表并入库
+            if not targets:
+                raw_w = await client.evaluate(
+                    sid,
+                    """(async () => {
+                      const r = await fetch('/janus/douyin/creator/pc/work_list?status=0&count=30&max_cursor=0&scene=star_atlas&device_platform=android&aid=1128&support_h265=1', {credentials:'include'});
+                      return await r.text();
+                    })()""",
+                )
+                if isinstance(raw_w, str) and raw_w.strip().startswith("{"):
+                    batch, _, _ = metrics.parse_douyin_work_list(raw_w)
+                    fetched_works.extend(batch)
+                    targets = [
+                        (str(w["work_id"]), str(w.get("title") or w["work_id"]))
+                        for w in batch[:want_works]
+                        if str(w.get("work_id") or "").isdigit()
+                    ]
+
+            for wid, wtitle in targets[:want_works]:
+                cursor = 0
+                got_list: list[dict[str, Any]] = []
+                seen_cids: set[str] = set()
+                for _page in range(3):
+                    batch_n = min(20, max(10, want_per_work - len(got_list)))
+                    raw_c = await client.evaluate(
+                        sid,
+                        f"""new Promise((resolve) => {{
+                          const xhr = new XMLHttpRequest();
+                          xhr.open('GET', '/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?aweme_id={wid}&cursor={cursor}&count={batch_n}&comment_select_options=0&sort_options=0&channel_id=618&app_id=2906&aid=2906&device_platform=webapp', true);
+                          xhr.withCredentials = true;
+                          xhr.onload = () => resolve(xhr.responseText || '');
+                          xhr.onerror = () => resolve('');
+                          xhr.send();
+                        }})""",
+                    )
+                    if not isinstance(raw_c, str) or not raw_c.strip().startswith("{"):
+                        errors.append(f"{wtitle[:18]}: 未返回 JSON")
+                        break
+                    try:
+                        payload = json.loads(raw_c)
+                    except ValueError:
+                        errors.append(f"{wtitle[:18]}: JSON 解析失败")
+                        break
+                    sc = payload.get("status_code")
+                    if sc not in (0, None):
+                        errors.append(f"{wtitle[:18]}: 接口返回 status_code={sc} {payload.get('status_msg') or ''}".strip())
+                        break
+                    raw_items = payload.get("comment_info_list") or payload.get("comments") or []
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        cid = str(item.get("cid") or item.get("comment_id") or "").strip()
+                        txt = str(item.get("text") or "").strip()
+                        if not cid or not txt or cid in seen_cids:
+                            continue
+                        seen_cids.add(cid)
+                        user = item.get("user") or item.get("user_info") or {}
+                        nick = str(user.get("nickname") or user.get("screen_name") or user.get("nick_name") or "抖音网友").strip()
+                        got_list.append({
+                            "comment_id": cid,
+                            "text": txt,
+                            "nickname": nick,
+                            "digg_count": int(item.get("digg_count") or 0),
+                            "reply_count": int(item.get("reply_comment_total") or item.get("reply_count") or 0),
+                            "create_time": int(item.get("create_time") or 0),
+                        })
+                    has_more = bool(payload.get("has_more"))
+                    next_cur = int(payload.get("cursor") or 0)
+                    if not has_more or next_cur <= cursor or len(got_list) >= want_per_work:
+                        break
+                    cursor = next_cur
+                    await asyncio.sleep(0.35)
+                collected_by_work.append((wid, wtitle, got_list))
+                await asyncio.sleep(0.35)
+
+        await client.with_tab(DOUYIN_CREATOR_COMMENT_URL, fn, wait_s=0.0)
+
+    if login_required:
+        return {
+            "ok": False,
+            "transport": "cdp",
+            "synced": 0,
+            "highIntentNew": 0,
+            "error": "专用 Chrome 中的抖音创作者中心未登录，请先在「系统 → 打开登录页」扫码登录抖音后重试",
+        }
+    if fetched_works:
+        metrics.upsert_works(conn, fetched_works)
+    if not collected_by_work:
+        return {
+            "ok": False,
+            "transport": "cdp",
+            "synced": 0,
+            "highIntentNew": 0,
+            "error": "未扫描到抖音作品，请确认专用 Chrome 已登录抖音创作者中心并已发布作品",
+        }
+
+    return _upsert_synced_comments(
+        conn,
+        work_items=collected_by_work,
+        errors=errors,
+        transport="cdp",
+        cfg=cfg,
+    )
+
+
 def sync_douyin_comments(
     conn: sqlite3.Connection,
     cfg: dict[str, Any] | None = None,
@@ -845,6 +1093,7 @@ def build_ops_overview(conn: sqlite3.Connection, cfg: dict[str, Any] | None = No
         "templates": list(REPLY_TEMPLATES.values()),
         "recommendedAvatarPersonaV2": RECOMMENDED_AVATAR_PERSONA_V2,
         "commentApiAvailable": bool(ad and ad.supports("comments")),
+        "commentCdpAvailable": True,
         "creatorCommentUrl": DOUYIN_CREATOR_COMMENT_URL,
         "lastSyncAt": last_sync,
     }

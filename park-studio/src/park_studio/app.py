@@ -272,6 +272,10 @@ class ReviewNextTopicsReq(BaseModel):
     views: int = 0
     multiple: float = 0.0
     platform: str = "douyin"
+    work_id: str = ""
+    count: int = 10
+    selected_comments: list[str] | None = None
+    extra_comments: str = ""
 
 
 class GenerateTitlesReq(BaseModel):
@@ -1121,11 +1125,14 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         return {"ok": True, **operations.build_ops_overview(conn, cfg)}
 
     @app.post("/api/ops/comments/sync")
-    def api_ops_comments_sync(req: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def api_ops_comments_sync(req: dict[str, Any] | None = None) -> dict[str, Any]:
         body = req or {}
         cfg = config.load_config()
-        limit_works = int(body.get("limitWorks") or 8)
+        limit_works = int(body.get("limitWorks") or 10)
         page_size = int(body.get("pageSize") or 30)
+        transport = str(body.get("transport") or "auto").strip().lower()
+        if transport == "cdp":
+            return await operations.sync_douyin_comments_cdp(conn, cfg, limit_works=limit_works, page_size=page_size)
         return operations.sync_douyin_comments(conn, cfg, limit_works=limit_works, page_size=page_size)
 
     @app.post("/api/ops/comments/reply")
@@ -1902,6 +1909,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         def run_job(log_fn) -> dict[str, Any]:
             eff = cfg.get("cutAgentBackend") or "inherit"
             log_fn(f"正在调用独立剪辑 Agent（{eff}）分析逐字稿、挑 Hook 并排动效镜头表…")
+            plan_data["drop"] = _load_cut_meta(cut_id).get("dropIdx") if _load_cut_meta(cut_id).get("dropIdx") is not None else (plan_data.get("drop") or [])
             res = cutter.ai_plan_shots(plan_data, title=row["title"], density=row["density"], cfg=cfg, positioning_text=pos_txt)
             # 将镜头编号反写回对应逐字稿行
             lines = list(plan_data.get("lines") or [])
@@ -1912,8 +1920,14 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                     if ln["i"] == sh.get("line_idx"):
                         ln["shot"] = sh["id"]
                         break
+            plan_data["lines"] = lines
+            plan_data["hooks"] = res["hooks"]
+            ep_dir = config.projects_dir() / f"EP{row['episode']}"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            (ep_dir / "plan.json").write_text(json.dumps(plan_data, ensure_ascii=False), encoding="utf-8")
             c2 = db.connect(db_file)
             try:
+                c2.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", (f"cut_plan:{cut_id}", json.dumps(plan_data, ensure_ascii=False)))
                 c2.execute(
                     "UPDATE cut_projects SET hook_idx_json=?, shots_json=?, lines_json=?, updated_at=? WHERE id=?",
                     (json.dumps(res["hooks"]), json.dumps(res["shots"], ensure_ascii=False), json.dumps(lines, ensure_ascii=False), db.now_iso(), cut_id),
@@ -1948,6 +1962,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             (ep_dir / "plan.json").write_text(json.dumps(plan_data, ensure_ascii=False), encoding="utf-8")
             c2 = db.connect(db_file)
             try:
+                c2.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", (f"cut_plan:{cut_id}", json.dumps(plan_data, ensure_ascii=False)))
                 c2.execute(
                     "UPDATE cut_projects SET lines_json=?, updated_at=? WHERE id=?",
                     (json.dumps(res["lines"], ensure_ascii=False), db.now_iso(), cut_id),
@@ -2255,35 +2270,156 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         db.log_event(conn, "AI", f"{res['backend']}/{res['model']}", "一键扩写口播初稿", f"{len(body_txt)} 字")
         return {"body": body_txt, "backend": res["backend"], "model": res["model"]}
 
+    def _query_work_comments(clean_title: str, work_id: str = "", limit: int = 40) -> list[sqlite3.Row]:
+        rows: list[sqlite3.Row] = []
+        if work_id:
+            rows = conn.execute(
+                """SELECT work_id, comment_id, author_name, text, digg_count, intent, intent_tag, work_title
+                   FROM comment_leads
+                   WHERE work_id=?
+                   ORDER BY intent_score DESC, digg_count DESC, comment_ts DESC
+                   LIMIT ?""",
+                (work_id, limit),
+            ).fetchall()
+        if not rows and clean_title:
+            core_title = re.split(r"\s*#", clean_title)[0].strip()[:24]
+            rows = conn.execute(
+                """SELECT work_id, comment_id, author_name, text, digg_count, intent, intent_tag, work_title
+                   FROM comment_leads
+                   WHERE work_title=?
+                      OR (? != '' AND work_title LIKE ?)
+                      OR work_id IN (SELECT work_id FROM platform_works WHERE title=? OR (? != '' AND title LIKE ?))
+                   ORDER BY intent_score DESC, digg_count DESC, comment_ts DESC
+                   LIMIT ?""",
+                (
+                    clean_title,
+                    core_title, f"%{core_title}%",
+                    clean_title,
+                    core_title, f"%{core_title}%",
+                    limit,
+                ),
+            ).fetchall()
+        return rows
+
+    @app.get("/api/review/work-comments")
+    def api_review_work_comments(title: str = "", work_id: str = "", limit: int = 40) -> dict[str, Any]:
+        rows = _query_work_comments(title.strip(), work_id.strip(), limit=max(1, min(100, int(limit or 40))))
+        items = [
+            {
+                "workId": str(r["work_id"]),
+                "commentId": str(r["comment_id"]),
+                "authorName": str(r["author_name"] or "网友"),
+                "text": str(r["text"] or ""),
+                "diggCount": int(r["digg_count"] or 0),
+                "intent": str(r["intent"] or "general"),
+                "intentTag": str(r["intent_tag"] or "泛互动"),
+                "workTitle": str(r["work_title"] or ""),
+            }
+            for r in rows
+        ]
+        return {"ok": True, "count": len(items), "comments": items}
+
     @app.post("/api/review/next-topics")
     def api_review_next_topics(req: ReviewNextTopicsReq) -> dict[str, Any]:
         if not req.title.strip():
             raise HTTPException(400, "作品标题不能为空")
+        want_n = max(1, min(15, int(req.count or 10)))
+        clean_title = req.title.strip()
+        work_id = (req.work_id or "").strip()
+
+        # 1. 优先使用用户勾选/传入的评论；未显式传入时自动捞取该视频在评论区雷达里的真实评论
+        c_lines: list[str] = []
+        if req.selected_comments is not None:
+            for raw_c in req.selected_comments[:40]:
+                s = str(raw_c or "").strip().replace("\n", " ")[:180]
+                if s:
+                    c_lines.append(s if s.startswith("- ") else f"- {s}")
+        else:
+            comment_rows = _query_work_comments(clean_title, work_id, limit=25)
+            for cr in comment_rows:
+                tag = cr["intent_tag"] or cr["intent"] or "评论"
+                digg = int(cr["digg_count"] or 0)
+                txt = str(cr["text"] or "").strip().replace("\n", " ")[:140]
+                if txt:
+                    c_lines.append(f"- [{tag} · 赞{digg}] @{cr['author_name'] or '网友'}: {txt}")
+
+        if (req.extra_comments or "").strip():
+            for ln in req.extra_comments.strip().splitlines()[:20]:
+                s = ln.strip()[:180]
+                if s:
+                    c_lines.append(f"- [补充评论] {s}")
+
+        comments_block = (
+            "该视频/评论区真实观众反馈与提问（请重点围绕这些评论反推选题）：\n" + "\n".join(c_lines) + "\n\n"
+            if c_lines
+            else ""
+        )
+
+        # 2. 尝试匹配该作品已讲过的口播逐字稿/文案，避免重复出题
+        ctx_text = ""
+        ep_row = conn.execute(
+            "SELECT publish_json FROM publish_episodes WHERE title=? OR nick=? ORDER BY id DESC LIMIT 1",
+            (clean_title, clean_title),
+        ).fetchone()
+        if ep_row:
+            try:
+                pj = json.loads(ep_row["publish_json"] or "{}")
+                ctx_text = str(pj.get("transcript") or pj.get("description") or "").strip()[:1200]
+            except Exception:
+                pass
+        if not ctx_text:
+            cut_row = conn.execute(
+                "SELECT lines_json FROM cut_projects WHERE title=? ORDER BY id DESC LIMIT 1",
+                (clean_title,),
+            ).fetchone()
+            if cut_row:
+                try:
+                    lns = json.loads(cut_row["lines_json"] or "[]")
+                    ctx_text = " ".join(str(x.get("text") or "") for x in lns if x.get("text"))[:1200]
+                except Exception:
+                    pass
+        ctx_block = f"本期视频已讲过的内容摘要（请勿重复，要在此基础上深挖或延伸）：\n{ctx_text}\n\n" if ctx_text else ""
+
+        comment_rule = (
+            "重点要求：上面附带了用户选定的真实评论区提问/高意向/痛点反馈，请**强绑定这些评论里的具体疑问、质疑、卡点或延伸需求来反推选题**，并在 comment_ref 字段明确标出对应了哪条/哪类评论。\n"
+            if comments_block
+            else "（注：当前未附带评论，请结合标题与内容延伸痛点，comment_ref 留空。）\n"
+        )
         prompt = (
             f"{_positioning_text()}\n\n"
-            f"这条已发作品跑出了好成绩：\n"
-            f"- 标题：{req.title}\n- 平台：{req.platform}\n- 实测播放：{req.views}\n- 平时倍数：{req.multiple}×\n\n"
-            "请复盘它为什么打中观众，并立刻反推出 3 个最值得连拍的下一期续集/衍生选题（换角度深挖或打反面痛点，绝不重复旧内容）。\n"
-            '严格只返回一个 JSON 数组（3 项），每项格式：{"title":"吸引点击的短视频标题","angle":"切入角度与为什么接得住上期流量(<=50字)","hook":"前5秒可直接开口念的开头句(<=80字)"}'
+            f"参考背景：\n"
+            f"- 主题/作品：{clean_title}\n- 平台：{req.platform}\n- 实测播放：{req.views}\n- 平时倍数：{req.multiple}×\n\n"
+            f"{ctx_block}"
+            f"{comments_block}"
+            f"{comment_rule}"
+            f"请复盘它为什么打中观众，并立刻反推出 {want_n} 个最值得连拍的下一期续集/衍生选题（角度彼此错开：如实操拆解、避坑反面、进阶方案、真实案例、评论答疑等，绝不重复旧内容）。\n"
+            f'严格只返回一个 JSON 数组（{want_n} 项），每项格式：{{"title":"吸引点击的短视频标题","angle":"切入角度与为什么接得住上期流量(<=60字)","hook":"前5秒可直接开口念的开头句(<=80字)","comment_ref":"对应的评论区痛点/提问(<=45字，无则留空)"}}'
         )
         try:
-            res = ai.run_prompt(prompt)
+            res = ai.run_prompt(prompt, timeout=180)
         except ai.AIError as exc:
             raise HTTPException(502, str(exc)) from exc
         parsed = ai.extract_json_block(res["text"])
         items: list[dict[str, str]] = []
         if isinstance(parsed, list):
-            for x in parsed[:3]:
+            for x in parsed[:want_n]:
                 if isinstance(x, dict) and str(x.get("title") or "").strip():
                     items.append({
                         "title": str(x.get("title") or "").strip(),
                         "angle": str(x.get("angle") or "").strip(),
                         "hook": str(x.get("hook") or "").strip(),
+                        "comment_ref": str(x.get("comment_ref") or "").strip(),
                     })
         if not items:
             raise HTTPException(502, "AI 未能返回结构化续集选题，请重试")
-        db.log_event(conn, "复盘", f"{res['backend']}/{res['model']}", "爆款反推续集选题", f"产出 {len(items)} 个")
-        return {"ok": True, "topics": items, "backend": res["backend"], "model": res["model"]}
+        db.log_event(conn, "复盘", f"{res['backend']}/{res['model']}", "爆款反推续集选题", f"产出 {len(items)} 个（结合 {len(c_lines)} 条评论）")
+        return {
+            "ok": True,
+            "topics": items,
+            "commentCount": len(c_lines),
+            "backend": res["backend"],
+            "model": res["model"],
+        }
 
     @app.post("/api/review/weekly-ai")
     def api_review_weekly_ai() -> dict[str, Any]:

@@ -951,21 +951,71 @@ def update_platform_copy(
 
 
 _DEEP_QUERY_FN = """
-function __psQueryAllDeep(root, sel, out) {
+function __psIsVisible(el) {
+  if (!el) return false;
+  const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+  if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+function __psQueryAllDeep(root, sel, out, visibleOnly = false) {
   if (!root) return out;
   try {
-    for (const el of root.querySelectorAll(sel)) out.push(el);
+    for (const el of root.querySelectorAll(sel)) {
+      if (!visibleOnly || __psIsVisible(el)) out.push(el);
+    }
   } catch (e) {}
   for (const el of root.querySelectorAll('*')) {
-    if (el.shadowRoot) __psQueryAllDeep(el.shadowRoot, sel, out);
+    if (el.shadowRoot) __psQueryAllDeep(el.shadowRoot, sel, out, visibleOnly);
+  }
+  for (const fr of root.querySelectorAll('iframe')) {
+    try {
+      if (fr.contentDocument) __psQueryAllDeep(fr.contentDocument, sel, out, visibleOnly);
+    } catch (e) {}
   }
   return out;
 }
-function __psQueryDeep(sel, nth = 0) {
-  const list = __psQueryAllDeep(document, sel, []);
+function __psQueryDeep(sel, nth = 0, visibleOnly = false) {
+  const list = __psQueryAllDeep(document, sel, [], visibleOnly);
   return list[nth] || null;
 }
 """
+
+
+def _channels_short_title(title: str) -> str:
+    """微信视频号短标题规范：6–16 字，移除不支持的标点符号。"""
+    import re
+
+    clean = re.sub(r"[，。、；！@#￥%…&*（）()【】\[\]{}|\\/<>~`·—–]+", " ", (title or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if len(clean) > 16:
+        clean = clean[:16].strip()
+    return clean
+
+
+def _smart_trim_title(title: str, limit: int) -> str:
+    t = (title or "").strip()
+    if len(t) <= limit:
+        return t
+    # 尽量在标点或空格处优雅截断，避免半截词
+    cut = t[:limit]
+    for sep in ("，", "。", "！", "？", "：", " ", "|", "｜", "、"):
+        idx = cut.rfind(sep)
+        if idx >= max(6, int(limit * 0.55)):
+            return cut[:idx].strip()
+    return cut.strip()
+
+
+def _compose_body_with_tags(desc: str, tag_line: str, max_len: int) -> str:
+    """拼接正文与话题，优先保证 #标签 完整不被截断。"""
+    d = (desc or "").strip()
+    if not tag_line or "#" in d:
+        return d[:max_len]
+    reserve = len(tag_line) + 2
+    if reserve >= max_len:
+        return tag_line[:max_len]
+    body_part = d[: max_len - reserve].rstrip()
+    return f"{body_part}\n\n{tag_line}".strip() if body_part else tag_line
 
 
 def _is_login_url(href: str) -> bool:
@@ -973,14 +1023,15 @@ def _is_login_url(href: str) -> bool:
     return any(k in low for k in ("passport.", "/login", "login.html", "accounts.google.com"))
 
 
-async def _wait_for_selector(client: cdp.CDPClient, sid: str, selector: str, *, nth: int = 0, timeout_s: float = 12.0) -> bool:
-    """轮询等待 SPA 页面的目标输入元素真正挂载到 DOM（支持递归穿透 Shadow DOM）。"""
+async def _wait_for_selector(client: cdp.CDPClient, sid: str, selector: str, *, nth: int = 0, timeout_s: float = 12.0, visible_only: bool = False) -> bool:
+    """轮询等待 SPA 页面的目标输入元素真正挂载到 DOM（支持递归穿透 Shadow DOM 与同源 iframe）。"""
     import time
 
     deadline = time.monotonic() + timeout_s
+    vflag = "true" if visible_only else "false"
     while time.monotonic() < deadline:
         try:
-            ok = await client.evaluate(sid, f"(() => {{ {_DEEP_QUERY_FN} return !!__psQueryDeep({json.dumps(selector)}, {nth}); }})()")
+            ok = await client.evaluate(sid, f"(() => {{ {_DEEP_QUERY_FN} return !!__psQueryDeep({json.dumps(selector)}, {nth}, {vflag}); }})()")
             if ok:
                 return True
         except Exception:
@@ -995,18 +1046,20 @@ async def _click_selector(client: cdp.CDPClient, sid: str, selector: str, *, nth
     return bool(
         await client.evaluate(
             sid,
-            f"(() => {{ {_DEEP_QUERY_FN} const el = __psQueryDeep({json.dumps(selector)}, {nth}); if (!el) return false; el.click(); return true; }})()",
+            f"(() => {{ {_DEEP_QUERY_FN} const el = __psQueryDeep({json.dumps(selector)}, {nth}, false); if (!el) return false; el.click(); return true; }})()",
         )
     )
 
 
-async def _set_input_value(client: cdp.CDPClient, sid: str, selector: str, value: str, *, nth: int = 0, wait_s: float = 10.0) -> bool:
-    if not await _wait_for_selector(client, sid, selector, nth=nth, timeout_s=wait_s):
+async def _set_input_value(client: cdp.CDPClient, sid: str, selector: str, value: str, *, nth: int = 0, wait_s: float = 10.0, visible_only: bool = True) -> bool:
+    if not await _wait_for_selector(client, sid, selector, nth=nth, timeout_s=wait_s, visible_only=visible_only):
         return False
+    vflag = "true" if visible_only else "false"
     js = f"""(() => {{
       {_DEEP_QUERY_FN}
-      const el = __psQueryDeep({json.dumps(selector)}, {nth});
+      const el = __psQueryDeep({json.dumps(selector)}, {nth}, {vflag});
       if (!el) return false;
+      el.scrollIntoView({{ block: 'center' }});
       el.focus();
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -1028,15 +1081,17 @@ async def _focus_and_insert(
     nth: int = 0,
     clear_first: bool = False,
     wait_s: float = 12.0,
+    visible_only: bool = True,
 ) -> bool:
-    """等待元素挂载 → 用原生 CDP 鼠标点击真实聚焦（兼容 X DraftJS / YouTube Polymer / 视频号 wujie）→ Input.insertText 写入。"""
-    if not await _wait_for_selector(client, sid, selector, nth=nth, timeout_s=wait_s):
+    """等待元素挂载 → 用原生 CDP 鼠标点击真实聚焦（兼容 X DraftJS / YouTube Polymer / 视频号 wujie / 公众号 ProseMirror）→ Input.insertText 写入。"""
+    if not await _wait_for_selector(client, sid, selector, nth=nth, timeout_s=wait_s, visible_only=visible_only):
         return False
+    vflag = "true" if visible_only else "false"
     rect = await client.evaluate(
         sid,
         f"""(() => {{
           {_DEEP_QUERY_FN}
-          const el = __psQueryDeep({json.dumps(selector)}, {nth});
+          const el = __psQueryDeep({json.dumps(selector)}, {nth}, {vflag});
           if (!el) return null;
           el.scrollIntoView({{ block: 'center' }});
           el.focus();
@@ -1056,6 +1111,77 @@ async def _focus_and_insert(
         await asyncio.sleep(0.15)
     await client.insert_text(sid, text)
     return True
+
+
+async def _channels_clear_location(client: cdp.CDPClient, sid: str) -> bool:
+    """微信视频号发表页默认会按 IP 自动填当前城市，主动点开位置下拉并选「不显示位置」。"""
+    info = await client.evaluate(
+        sid,
+        f"""(() => {{
+          {_DEEP_QUERY_FN}
+          const disp = __psQueryDeep('.post-position-wrap .position-display', 0, true);
+          if (!disp) return null;
+          const cur = (disp.innerText || '').trim();
+          if (!cur || cur.includes('不显示位置')) return {{ alreadyClear: true, cur }};
+          disp.scrollIntoView({{ block: 'center' }});
+          const r = disp.getBoundingClientRect();
+          return {{
+            alreadyClear: false,
+            cur,
+            x: r.left + Math.min(80, Math.max(12, r.width / 2)),
+            y: r.top + r.height / 2,
+          }};
+        }})()""",
+    )
+    if not isinstance(info, dict) or info.get("alreadyClear"):
+        return False
+
+    active_sid = client._session_aliases.get(sid, sid)
+    x, y = float(info["x"]), float(info["y"])
+    await client.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}, session_id=active_sid)
+    await client.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}, session_id=active_sid)
+    await asyncio.sleep(0.6)
+
+    opt_rect = await client.evaluate(
+        sid,
+        f"""(() => {{
+          {_DEEP_QUERY_FN}
+          function collect(root, out) {{
+            if (!root) return;
+            for (const el of root.querySelectorAll('.option-item, .location-item')) {{
+              const tx = (el.innerText || '').trim();
+              if (tx.includes('不显示位置') && __psIsVisible(el)) out.push(el);
+            }}
+            for (const el of root.querySelectorAll('*')) {{
+              if (el.shadowRoot) collect(el.shadowRoot, out);
+            }}
+          }}
+          const hits = [];
+          collect(document, hits);
+          const target = hits[0];
+          if (!target) return null;
+          target.scrollIntoView({{ block: 'center' }});
+          const r = target.getBoundingClientRect();
+          return {{ x: r.left + Math.min(80, Math.max(12, r.width / 2)), y: r.top + r.height / 2 }};
+        }})()""",
+    )
+    if not isinstance(opt_rect, dict):
+        return False
+
+    ox, oy = float(opt_rect["x"]), float(opt_rect["y"])
+    await client.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": ox, "y": oy, "button": "left", "clickCount": 1}, session_id=active_sid)
+    await client.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": ox, "y": oy, "button": "left", "clickCount": 1}, session_id=active_sid)
+    await asyncio.sleep(0.4)
+
+    after = await client.evaluate(
+        sid,
+        f"""(() => {{
+          {_DEEP_QUERY_FN}
+          const disp = __psQueryDeep('.post-position-wrap .position-display', 0, true);
+          return disp ? (disp.innerText || '').trim() : '';
+        }})()""",
+    )
+    return isinstance(after, str) and ("不显示位置" in after or after != info.get("cur"))
 
 
 async def fill_platform(
@@ -1088,7 +1214,8 @@ async def fill_platform(
     cfg = cfg or config.load_config()
     ep_num = int(ep["episode"])
     video_file = Path(ep["videoPath"]).expanduser() if ep.get("videoPath") else None
-    has_video = bool(video_file and video_file.is_file())
+    video_size = video_file.stat().st_size if (video_file and video_file.is_file()) else 0
+    has_video = bool(video_file and video_file.is_file() and video_size >= 1024)
     video_fp = _file_fingerprint(video_file) if has_video else ""
 
     # 0. 断点续传：核对持久检查点 + 数据库状态，已就绪且文件指纹一致时直接复用跳过
@@ -1373,7 +1500,10 @@ async def fill_platform(
             if not uploaded_ok:
                 filled_notes.append("未找到媒体上传框或上传未生效")
         elif pid in video_required_plats:
-            filled_notes.append("未在「发布 → 打包」绑定本地 .mp4（视频平台需先选片才会出现标题和文案框）")
+            if video_file and video_file.is_file() and video_size < 1024:
+                filled_notes.append(f"视频文件为空或损坏（{video_size} 字节）：{video_file.name}，请先在剪辑台渲染或绑定真实成片 .mp4")
+            else:
+                filled_notes.append("未在「发布 → 打包」绑定本地 .mp4（视频平台需先选片才会出现标题和文案框）")
 
         # 2. 单一串行 UI 填写队列：聚焦标签页、检用户接管、填标题/正文/标签
         async with lock:
@@ -1392,18 +1522,22 @@ async def fill_platform(
                         filled_notes.append("未等到 X 发帖输入框挂载")
                 elif pid == "douyin":
                     if uploaded_ok:
-                        if await _set_input_value(client, sid, "input[placeholder*='标题'], input[placeholder*='作品标题']", title[:30], wait_s=14.0):
+                        dy_title = _smart_trim_title(title, 30)
+                        dy_body = tag_line if (desc == title and tag_line) else _compose_body_with_tags(desc, tag_line, 900)
+                        if await _set_input_value(client, sid, "input[placeholder*='填写作品标题'], input[placeholder*='作品标题'], input[placeholder*='标题']", dy_title, wait_s=20.0):
                             filled_notes.append("已填抖音标题")
                             text_filled_ok = True
-                        if douyin_body and await _focus_and_insert(client, sid, ".zone-container[contenteditable=true], [contenteditable=true]", douyin_body[:400], wait_s=6.0):
+                        if dy_body and await _focus_and_insert(client, sid, ".zone-container[contenteditable=true], div.ace-line, [contenteditable=true]", dy_body, clear_first=True, wait_s=8.0):
                             filled_notes.append("已填简介与话题")
                             text_filled_ok = True
                 elif pid == "xhs":
                     if uploaded_ok:
-                        if await _set_input_value(client, sid, "input[placeholder*='标题']", title[:20], wait_s=14.0):
+                        xhs_title = _smart_trim_title(title, 20)
+                        xhs_body = _compose_body_with_tags(desc, tag_line, 950)
+                        if await _set_input_value(client, sid, "input[placeholder*='标题']", xhs_title, wait_s=16.0):
                             filled_notes.append("已填小红书标题")
                             text_filled_ok = True
-                        if await _focus_and_insert(client, sid, ".tiptap.ProseMirror, .ProseMirror, #post-textarea, [contenteditable=true]", full_body[:600], wait_s=6.0):
+                        if await _focus_and_insert(client, sid, ".tiptap.ProseMirror, .ProseMirror, #post-textarea, [contenteditable=true]", xhs_body, clear_first=True, wait_s=8.0):
                             filled_notes.append("已填正文与标签")
                             text_filled_ok = True
                 elif pid == "bilibili":
@@ -1422,10 +1556,16 @@ async def fill_platform(
                         )
                         await asyncio.sleep(0.3)
                 elif pid == "channels":
-                    if uploaded_ok:
-                        if await _focus_and_insert(client, sid, "[contenteditable=true]", full_body[:500], wait_s=12.0):
-                            filled_notes.append("已填视频号描述")
-                            text_filled_ok = True
+                    ch_body = _compose_body_with_tags(desc, tag_line, 900)
+                    ch_short = _channels_short_title(title)
+                    if await _focus_and_insert(client, sid, ".input-editor[data-placeholder*='描述'], .input-editor, [contenteditable=true]", ch_body, clear_first=True, wait_s=12.0):
+                        filled_notes.append("已填视频号描述与话题")
+                        text_filled_ok = True
+                    if ch_short and await _set_input_value(client, sid, "input[placeholder*='短标题'], input.weui-desktop-form__input", ch_short, wait_s=6.0):
+                        filled_notes.append(f"已填短标题「{ch_short}」")
+                        text_filled_ok = True
+                    if await _channels_clear_location(client, sid):
+                        filled_notes.append("已取消位置显示")
                 elif pid == "youtube":
                     if uploaded_ok:
                         if await _focus_and_insert(client, sid, "#textbox", title[:100], nth=0, clear_first=True, wait_s=14.0):
@@ -1462,12 +1602,32 @@ async def fill_platform(
                         })()""",
                     )
                     await asyncio.sleep(0.5)
-                    if await _set_input_value(client, sid, "#title, textarea[placeholder*='标题'], input[placeholder*='标题']", title[:64], wait_s=12.0):
+                    # 新版公众号编辑器把标题改成了带 data-placeholder="请在这里输入标题" 的 ProseMirror，不再是可见 <input id="title">
+                    wx_title_ok = await _focus_and_insert(
+                        client, sid, ".ProseMirror[data-placeholder*='标题']", title[:64], clear_first=True, wait_s=8.0
+                    )
+                    if not wx_title_ok:
+                        wx_title_ok = await _set_input_value(
+                            client, sid, "#title, textarea[placeholder*='标题'], input[placeholder*='标题']", title[:64], wait_s=6.0
+                        )
+                    if wx_title_ok:
                         filled_notes.append("已填公众号标题")
                         text_filled_ok = True
-                    if await _focus_and_insert(client, sid, ".ProseMirror, [contenteditable=true]", full_body[:4000], wait_s=8.0):
+                    # 正文必须避开标题的 ProseMirror，命中真正的正文编辑器（不带「标题」placeholder 的可见 ProseMirror）
+                    wx_body_ok = await _focus_and_insert(
+                        client, sid, ".ProseMirror:not([data-placeholder*='标题'])", full_body[:4000], clear_first=True, wait_s=8.0
+                    )
+                    if not wx_body_ok:
+                        wx_body_ok = await _focus_and_insert(
+                            client, sid, ".ProseMirror, [contenteditable=true]", full_body[:4000], nth=1, clear_first=True, wait_s=4.0
+                        )
+                    if wx_body_ok:
                         filled_notes.append("已填公众号正文草稿")
                         text_filled_ok = True
+                    # 顺手填写转发卡片摘要（选填）
+                    wx_summary = (desc or "").replace("\n", " ").strip()[:115]
+                    if wx_summary:
+                        await _set_input_value(client, sid, "#js_description, textarea[placeholder*='摘要']", wx_summary, wait_s=2.0)
             except Exception as exc:
                 filled_notes.append(f"部分字段待人工补全({str(exc)[:40]})")
 

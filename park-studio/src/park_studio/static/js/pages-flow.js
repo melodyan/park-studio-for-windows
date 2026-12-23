@@ -4,7 +4,7 @@
   const PS = window.PS;
 
   // ==================== 选题 · 找：日报 · 对标（#source，完整对齐管理员版 topic-studio） ====================
-  let srcTab = 'newsletter', srcIdx = 0, srcDay = '', savedDay = '', srcItemId = '', savedSelKey = '';
+  let srcTab = 'newsletter', srcIdx = 0, srcDay = '', savedDay = 'all', savedSource = 'all', srcItemId = '', savedSelKey = '';
   const issueCache = new Map();
   const savedCache = new Map();
   const itemDetailCache = new Map();
@@ -88,16 +88,90 @@
 
   function renderNoteReader(cur) {
     if (!cur) return '<p class="sub" style="padding:36px 0;text-align:center">暂无内容</p>';
-    const meta = [cur.author, cur.site, cur.day ? cnMonthDay(cur.day) : cur.date].filter(Boolean).join(' · ');
+    const isDouyin = cur.source === 'douyin_like' || cur.source === 'douyin_favorite';
+    const meta = [cur.author, cur.site, cur.date || (cur.day ? cnMonthDay(cur.day) : '')].filter(Boolean).join(' · ');
+    const stats = Array.isArray(cur.stats) ? cur.stats : [];
+    const statsHtml = stats.length
+      ? `<div class="money-stats" style="margin:10px 0 12px">${stats.map(s => `<div class="money-stat"><b>${PS.esc(s.value)}</b><span class="sub">${PS.esc(s.label)}</span></div>`).join('')}</div>`
+      : '';
+    const coverHtml = cur.coverUrl
+      ? `<div style="margin:10px 0 14px"><a href="${PS.esc(cur.url || '#')}" target="_blank" rel="noopener noreferrer"><img src="${PS.esc(cur.coverUrl)}" referrerpolicy="no-referrer" alt="" style="max-height:220px;max-width:100%;border-radius:10px;border:1px solid var(--line);object-fit:cover"></a></div>`
+      : '';
+    const tagCls = cur.source === 'douyin_favorite' ? 'accent' : cur.source === 'douyin_like' ? 'hot' : '';
+
+    if (isDouyin) {
+      const hasExt = Boolean(cur.hasTranscript || (cur.comments && cur.comments.length));
+      const extractBtn = `<button class="btn ${hasExt ? '' : 'primary'} s" type="button" id="extractDouyinBtn" data-force="${hasExt ? '1' : '0'}">${hasExt ? '重新提取原文与热评' : '🎙️ 提取转写原文 & 热评'}</button>`;
+      const descHtml = cur.desc
+        ? `<div class="src-daily" style="margin:10px 0 14px"><div class="sub" style="font-size:11.5px;margin-bottom:4px">原视频简介</div><p class="m0">${PS.esc(cur.desc)}</p></div>`
+        : '';
+      const transcriptHtml = cur.transcript
+        ? `<div class="src-deep" style="margin-top:14px">
+            <div class="row" style="align-items:center;margin-bottom:8px">
+              <div class="src-full-h m0">📝 视频口播转写原文</div>
+              <span class="sub" style="font-size:11.5px;margin-left:8px">${cur.transcript.length} 字${cur.extractedAt ? ` · ${PS.esc(cur.extractedAt)}` : ''}</span>
+              <span class="grow"></span>
+              <button class="btn s" type="button" id="copyTranscriptBtn">复制原文</button>
+            </div>
+            <div class="src-md" style="white-space:pre-wrap;line-height:1.75">${PS.esc(cur.transcript)}</div>
+          </div>`
+        : `<div class="src-notice" style="margin-top:12px">尚未提取口播转写原文。点上方「🎙️ 提取转写原文 & 热评」，会自动用本机 Whisper 转写完整口播稿并抓取该视频评论区精选热评。</div>`;
+
+      const cmts = Array.isArray(cur.comments) ? cur.comments : [];
+      const commentsHtml = cmts.length
+        ? `<div class="src-deep" style="margin-top:14px">
+            <div class="row" style="align-items:center;margin-bottom:8px">
+              <div class="src-full-h m0">💬 评论区精选（Top ${cmts.length}）</div>
+            </div>
+            <div class="stack tight">
+              ${cmts.map(c => `
+                <div style="padding:10px 12px;border-radius:10px;background:var(--sunk);border:1px solid var(--line)">
+                  <div class="row wrap" style="gap:6px;margin-bottom:4px;font-size:12px">
+                    <b>${PS.esc(c.user || '网友')}</b>
+                    ${c.ip ? `<span class="sub">${PS.esc(c.ip)}</span>` : ''}
+                    ${c.time ? `<span class="sub">${PS.esc(c.time)}</span>` : ''}
+                    <span class="grow"></span>
+                    ${c.digg ? `<span class="pill" style="padding:1px 6px;font-size:11px">👍 ${PS.esc(String(c.digg))}</span>` : ''}
+                    ${c.replies ? `<span class="sub">💬 ${PS.esc(String(c.replies))} 回复</span>` : ''}
+                  </div>
+                  <div style="font-size:13.5px;line-height:1.6">${PS.esc(c.text || '')}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>`
+        : (cur.extractedAt ? `<div class="src-notice" style="margin-top:10px">本次提取未获取到公开热评（可能评论较少或已关闭评论）。</div>` : '');
+
+      return `
+        <div class="src-read-h">
+          <h2>${PS.esc(cur.title)}${origLink(cur.url)}</h2>
+          <div class="row wrap" style="gap:6px">
+            <span class="sub grow">${PS.esc(meta)}</span>
+            ${extractBtn}
+            ${cur.url ? `<a class="btn s" href="${PS.esc(cur.url)}" target="_blank" rel="noopener noreferrer">看原视频 ↗</a>` : ''}
+            <button class="btn primary s" type="button" id="addTopicBtn">+ 加入选题</button>
+          </div>
+        </div>
+        ${cur.tag ? `<span class="pill ${tagCls}" style="margin-bottom:8px;display:inline-flex">${PS.esc(cur.tag)}</span>` : ''}
+        ${statsHtml}
+        ${coverHtml}
+        ${descHtml}
+        ${transcriptHtml}
+        ${commentsHtml}
+      `;
+    }
+
     return `
       <div class="src-read-h">
         <h2>${PS.esc(cur.title)}${origLink(cur.url)}</h2>
         <div class="row wrap">
           <span class="sub grow">${PS.esc(meta)}</span>
+          ${cur.url ? `<a class="btn s" href="${PS.esc(cur.url)}" target="_blank" rel="noopener noreferrer">看原文 ↗</a>` : ''}
           <button class="btn primary s" type="button" id="addTopicBtn">+ 加入选题</button>
         </div>
       </div>
-      ${cur.tag ? `<span class="src-cat-pill">${PS.esc(cur.tag)}</span>` : ''}
+      ${cur.tag ? `<span class="pill ${tagCls}" style="margin-bottom:8px;display:inline-flex">${PS.esc(cur.tag)}</span>` : ''}
+      ${statsHtml}
+      ${coverHtml}
       <div class="src-md">${PS.md(cur.body || cur.excerpt || '')}</div>
     `;
   }
@@ -157,20 +231,23 @@
 
     let savedD = PS._savedDaily || null;
     if (srcTab === 'saved') {
-      const wantDay = savedDay || (savedD ? savedD.day : '');
-      if (wantDay && savedCache.has(wantDay)) {
-        savedD = savedCache.get(wantDay);
-      } else if (!savedD || (savedDay && savedD.day !== savedDay)) {
+      const wantDay = savedDay || 'all';
+      const wantSrc = savedSource || 'all';
+      const skey = `${wantDay}|${wantSrc}`;
+      if (savedCache.has(skey)) {
+        savedD = savedCache.get(skey);
+      } else {
         try {
-          const r = await PS.api('GET', `/api/source/saved${savedDay ? `?day=${encodeURIComponent(savedDay)}` : ''}`);
+          const qs = new URLSearchParams();
+          if (wantDay && wantDay !== 'all') qs.set('day', wantDay);
+          if (wantSrc && wantSrc !== 'all') qs.set('source', wantSrc);
+          const r = await PS.api('GET', `/api/source/saved${qs.toString() ? `?${qs.toString()}` : ''}`);
           if (r) {
             savedD = r;
-            if (r.day) savedCache.set(r.day, r);
-            if (!savedDay) PS._savedDaily = r;
+            savedCache.set(skey, r);
+            if (wantDay === 'all' && wantSrc === 'all') PS._savedDaily = r;
           }
         } catch (e) {}
-      } else if (savedD && savedD.day) {
-        savedCache.set(savedD.day, savedD);
       }
     }
 
@@ -242,65 +319,101 @@
         <div class="card flush src-list" id="srcList">${listHtml}</div>
         <div class="card src-read" id="srcRead">${renderNewsletterReader(cached || activeBasic, !cached && !!activeBasic, hlById.get(srcItemId))}</div>
       </div>`;
-    } else if (srcTab === 'saved' && savedD && (savedD.cards?.length || savedD.items?.length)) {
-      const cards = savedD.cards || [];
-      const items = savedD.items || [];
-      const allKeys = [...cards.map(c => `c:${c.id}`), ...items.map((it, i) => `i:${i}`)];
-      if (!savedSelKey || !allKeys.includes(savedSelKey)) savedSelKey = allKeys[0] || '';
-
-      const cardRows = cards.map(c => {
-        const key = `c:${c.id}`;
-        const top = (c.results || [])[0];
-        return `<div class="src-row ${savedSelKey === key ? 'on' : ''}" data-skey="${PS.esc(key)}">
-          <div class="src-meta">
-            <span class="pill ${c.verdict === '值得试' ? 'accent' : c.verdict === '流量卡' ? 'info' : ''}" style="padding:1px 7px;font-size:11px">${PS.esc(c.verdict || '机会卡')}</span>
-            <span class="sub">Pete 商业机会卡</span>
+    } else if (srcTab === 'saved') {
+      const cards = savedD?.cards || [];
+      const items = savedD?.items || [];
+      const counts = savedD?.counts || { all: items.length, douyin_like: 0, douyin_favorite: 0, local: 0 };
+      const dyMeta = savedD?.douyinMeta || {};
+      const syncHint = dyMeta.lastSyncedAt
+        ? `上次同步：${dyMeta.lastSyncedAt}${dyMeta.nickname ? `（${dyMeta.nickname}）` : ''} · 喜欢 ${dyMeta.likesCount ?? counts.douyin_like} · 收藏 ${dyMeta.favoritesCount ?? counts.douyin_favorite}`
+        : '通过专用 Chrome 一键拉取当前登录抖音号的「喜欢」与「收藏」列表';
+      const toolbarHtml = `
+        <div class="row wrap" style="gap:8px;align-items:center;margin-top:-6px;margin-bottom:10px">
+          <div class="seg">
+            <button type="button" class="${savedSource === 'all' ? 'on' : ''}" data-savsrc="all">全部 ${counts.all ?? items.length}</button>
+            <button type="button" class="${savedSource === 'douyin_like' ? 'on' : ''}" data-savsrc="douyin_like">❤️ 抖音喜欢 ${counts.douyin_like ?? 0}</button>
+            <button type="button" class="${savedSource === 'douyin_favorite' ? 'on' : ''}" data-savsrc="douyin_favorite">⭐ 抖音收藏 ${counts.douyin_favorite ?? 0}</button>
+            ${counts.local ? `<button type="button" class="${savedSource === 'local' ? 'on' : ''}" data-savsrc="local">📝 本地剪藏 ${counts.local}</button>` : ''}
           </div>
-          <div><button class="src-t" type="button" data-skey="${PS.esc(key)}">${PS.esc(c.title)}</button>${origLink(c.url)}</div>
-          ${top ? `<p class="src-x"><b class="money-num">${PS.esc(top.value)}</b> ${PS.esc(top.label)}</p>` : (c.headline ? `<p class="src-x">${PS.esc(c.headline)}</p>` : '')}
+          <span class="sub grow" style="font-size:12px">${PS.esc(syncHint)}</span>
+          <button class="btn primary s" type="button" id="syncDouyinSavedBtn">同步抖音喜欢 / 收藏</button>
         </div>`;
-      }).join('');
 
-      const itemRows = items.map((it, i) => {
-        const key = `i:${i}`;
-        return `<div class="src-row ${savedSelKey === key ? 'on' : ''}" data-skey="${key}">
-          <div class="src-meta">
-            <span class="pill" style="padding:1px 7px;font-size:11px">${PS.esc(it.tag || '收藏')}</span>
-            <span class="sub">${PS.esc([it.author, it.site].filter(Boolean).join(' · '))}</span>
-          </div>
-          <div><button class="src-t" type="button" data-skey="${key}">${PS.esc(it.title)}</button>${origLink(it.url)}</div>
-          ${it.excerpt ? `<p class="src-x">${PS.esc(it.excerpt)}</p>` : ''}
-        </div>`;
-      }).join('');
+      if (cards.length || items.length) {
+        const allKeys = [...cards.map(c => `c:${c.id}`), ...items.map((it, i) => `i:${i}`)];
+        if (!savedSelKey || !allKeys.includes(savedSelKey)) savedSelKey = allKeys[0] || '';
 
-      const renderSavedCurrent = () => {
-        if (savedSelKey.startsWith('c:')) {
-          const cid = savedSelKey.slice(2);
-          const card = cards.find(c => c.id === cid);
-          return card ? renderMoneyCardReader(card) : '<p class="sub">暂无内容</p>';
-        }
-        const idx = Number(savedSelKey.slice(2) || 0);
-        return renderNoteReader(items[idx] || items[0]);
-      };
-
-      body = `
-        <p class="sub m0" style="margin-top:-8px">个人收藏、剪藏与商业机会卡，一天一期（来自本地 Obsidian 只读目录）。</p>
-        <div class="src-split" id="srcSplit">
-          <div class="card flush src-list" id="srcList">
-            <div class="src-issue-h">
-              <div class="min0">
-                <div class="sub" style="font-size:12px">${savedD.latest ? '最新一天' : '往期'}</div>
-                <b class="clip1" style="font-size:15px">${PS.esc(cnMonthDay(savedD.day))} · ${savedD.total} 条</b>
-              </div>
-              <select id="srcDay" aria-label="看哪一天">
-                ${(savedD.days || [savedD.day]).map(d => `<option value="${PS.esc(d)}" ${d === savedD.day ? 'selected' : ''}>${PS.esc(d)}</option>`).join('')}
-              </select>
+        const cardRows = cards.map(c => {
+          const key = `c:${c.id}`;
+          const top = (c.results || [])[0];
+          return `<div class="src-row ${savedSelKey === key ? 'on' : ''}" data-skey="${PS.esc(key)}">
+            <div class="src-meta">
+              <span class="pill ${c.verdict === '值得试' ? 'accent' : c.verdict === '流量卡' ? 'info' : ''}" style="padding:1px 7px;font-size:11px">${PS.esc(c.verdict || '机会卡')}</span>
+              <span class="sub">Pete 商业机会卡</span>
             </div>
-            ${cards.length ? `<div class="src-group">Pete 商业机会卡 · ${cards.length} 张</div>${cardRows}` : ''}
-            ${items.length ? `<div class="src-day">亲手收藏与剪藏 ${items.length} 条</div>${itemRows}` : ''}
-          </div>
-          <div class="card src-read" id="srcRead">${renderSavedCurrent()}</div>
-        </div>`;
+            <div><button class="src-t" type="button" data-skey="${PS.esc(key)}">${PS.esc(c.title)}</button>${origLink(c.url)}</div>
+            ${top ? `<p class="src-x"><b class="money-num">${PS.esc(top.value)}</b> ${PS.esc(top.label)}</p>` : (c.headline ? `<p class="src-x">${PS.esc(c.headline)}</p>` : '')}
+          </div>`;
+        }).join('');
+
+        const itemRows = items.map((it, i) => {
+          const key = `i:${i}`;
+          const pillCls = it.source === 'douyin_favorite' ? 'accent' : it.source === 'douyin_like' ? 'hot' : '';
+          return `<div class="src-row ${savedSelKey === key ? 'on' : ''}" data-skey="${key}">
+            <div class="src-meta">
+              <span class="pill ${pillCls}" style="padding:1px 7px;font-size:11px">${PS.esc(it.tag || '收藏')}</span>
+              ${it.hasTranscript ? '<span class="pill good" style="padding:1px 6px;font-size:10.5px">已转写</span>' : ''}
+              ${it.commentsCount ? `<span class="pill info" style="padding:1px 6px;font-size:10.5px">热评 ${it.commentsCount}</span>` : ''}
+              <span class="sub">${PS.esc([it.author, it.day || it.site].filter(Boolean).join(' · '))}</span>
+            </div>
+            <div><button class="src-t" type="button" data-skey="${key}">${PS.esc(it.title)}</button>${origLink(it.url)}</div>
+            ${it.statLine ? `<p class="src-x" style="font-size:11.5px;opacity:.85">${PS.esc(it.statLine)}</p>` : (it.excerpt ? `<p class="src-x">${PS.esc(it.excerpt)}</p>` : '')}
+          </div>`;
+        }).join('');
+
+        const renderSavedCurrent = () => {
+          if (savedSelKey.startsWith('c:')) {
+            const cid = savedSelKey.slice(2);
+            const card = cards.find(c => c.id === cid);
+            return card ? renderMoneyCardReader(card) : '<p class="sub">暂无内容</p>';
+          }
+          const idx = Number(savedSelKey.slice(2) || 0);
+          return renderNoteReader(items[idx] || items[0]);
+        };
+
+        const dayLabel = (!savedD.day || savedD.day === 'all') ? '全部日期' : cnMonthDay(savedD.day);
+        body = `
+          ${toolbarHtml}
+          <div class="src-split" id="srcSplit">
+            <div class="card flush src-list" id="srcList">
+              <div class="src-issue-h">
+                <div class="min0">
+                  <div class="sub" style="font-size:12px">${savedD.day === 'all' ? '全部已同步与收藏' : '按日期筛选'}</div>
+                  <b class="clip1" style="font-size:15px">${PS.esc(dayLabel)} · ${savedD.total} 条</b>
+                </div>
+                <select id="srcDay" aria-label="按日期筛选">
+                  <option value="all" ${(!savedD.day || savedD.day === 'all') ? 'selected' : ''}>全部日期</option>
+                  ${(savedD.days || []).map(d => `<option value="${PS.esc(d)}" ${d === savedD.day ? 'selected' : ''}>${PS.esc(d)}</option>`).join('')}
+                </select>
+              </div>
+              ${cards.length ? `<div class="src-group">Pete 商业机会卡 · ${cards.length} 张</div>${cardRows}` : ''}
+              ${items.length ? `<div class="src-day">收藏与喜欢列表 ${items.length} 条</div>${itemRows}` : ''}
+            </div>
+            <div class="card src-read" id="srcRead">${renderSavedCurrent()}</div>
+          </div>`;
+      } else {
+        body = `
+          ${toolbarHtml}
+          <section class="card stack" style="align-items:flex-start;padding:28px">
+            <h3 class="m0">当前筛选下还没有收藏或喜欢的视频</h3>
+            <p class="sub m0">点右上角「同步抖音喜欢 / 收藏」，会通过专用 Chrome 自动拉取你抖音账号的「喜欢」和「收藏」视频列表，方便直接浏览文案、互动数据并一键加入选题池。</p>
+            <div class="row wrap" style="gap:8px;margin-top:6px">
+              <button class="btn primary s" type="button" id="syncDouyinSavedBtnEmpty">立即同步抖音喜欢 / 收藏</button>
+              ${savedSource !== 'all' ? '<button class="btn s" type="button" data-savsrc="all">查看全部来源</button>' : ''}
+              <a class="btn s" href="#settings">或去配置 Obsidian 剪藏目录 ›</a>
+            </div>
+          </section>`;
+      }
     } else if (srcTab === 'dev') {
       body = renderDevDailyHTML(devD);
     } else if (srcTab === 'obsidian' || srcTab === 'newsletter' || srcTab === 'saved') {
@@ -447,47 +560,123 @@
       } else {
         bindAddTopic(() => currentDetail);
       }
-    } else if (srcTab === 'saved' && savedD && (savedD.cards?.length || savedD.items?.length)) {
-      const readBox = main.querySelector('#srcRead');
-      const listBox = main.querySelector('#srcList');
-      const cards = savedD.cards || [];
-      const items = savedD.items || [];
-      const curObj = () => savedSelKey.startsWith('c:')
-        ? cards.find(c => c.id === savedSelKey.slice(2))
-        : items[Number(savedSelKey.slice(2) || 0)];
-
-      const bindReaderActs = () => {
-        bindAddTopic(curObj);
-        readBox.querySelectorAll('[data-mcstate]').forEach(b => b.onclick = async () => {
-          const c = curObj();
-          if (!c) return;
-          const st = b.dataset.mcstate;
-          await PS.api('POST', '/api/source/moneycard-state', { id: c.id, state: st }).catch(() => {});
-          c.state = st;
-          readBox.innerHTML = renderMoneyCardReader(c);
-          bindReaderActs();
-          PS.toast(st === 'ok' ? '已标记「通过」' : st === 'out' ? '已标记「不要」' : '已改回等审', 'good');
+    } else if (srcTab === 'saved') {
+      const bindSyncBtn = btn => {
+        if (!btn) return;
+        btn.addEventListener('click', async () => {
+          const origTxt = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = '正在同步抖音喜欢 / 收藏…';
+          try {
+            const r = await PS.api('POST', '/api/source/saved/sync-douyin');
+            savedCache.clear();
+            if (r.savedDaily) {
+              PS._savedDaily = r.savedDaily;
+              savedCache.set('all|all', r.savedDaily);
+            }
+            savedDay = 'all';
+            savedSource = 'all';
+            savedSelKey = '';
+            PS.toast(`同步完成：抖音喜欢 ${r.likesCount} 条 · 收藏 ${r.favoritesCount} 条（新增 ${r.newCount} 条）`, 'good');
+            PS.pages.source('saved', 'all');
+          } catch (e) {
+            PS.toast(e?.message || '同步失败，请确认专用 Chrome 已登录抖音网页版', 'bad');
+            btn.disabled = false;
+            btn.textContent = origTxt;
+          }
         });
       };
+      bindSyncBtn(main.querySelector('#syncDouyinSavedBtn'));
+      bindSyncBtn(main.querySelector('#syncDouyinSavedBtnEmpty'));
 
-      listBox.addEventListener('click', e => {
-        if (e.target.closest('[data-ext]')) return;
-        const row = e.target.closest('[data-skey]');
-        if (!row) return;
-        savedSelKey = row.dataset.skey;
-        listBox.querySelectorAll('.src-row.on').forEach(el => el.classList.remove('on'));
-        row.classList.add('on');
-        const obj = curObj();
-        readBox.innerHTML = savedSelKey.startsWith('c:') ? renderMoneyCardReader(obj) : renderNoteReader(obj);
-        readBox.scrollTop = 0;
+      main.querySelectorAll('[data-savsrc]').forEach(b => {
+        b.addEventListener('click', () => {
+          savedSource = b.dataset.savsrc || 'all';
+          savedSelKey = '';
+          PS.pages.source('saved', savedDay || 'all');
+        });
+      });
+
+      const readBox = main.querySelector('#srcRead');
+      const listBox = main.querySelector('#srcList');
+      const cards = savedD?.cards || [];
+      const items = savedD?.items || [];
+      if (readBox && listBox && (cards.length || items.length)) {
+        const curObj = () => savedSelKey.startsWith('c:')
+          ? cards.find(c => c.id === savedSelKey.slice(2))
+          : items[Number(savedSelKey.slice(2) || 0)];
+
+        const bindReaderActs = () => {
+          bindAddTopic(curObj);
+          readBox.querySelector('#copyTranscriptBtn')?.addEventListener('click', () => {
+            const obj = curObj();
+            if (obj?.transcript) {
+              navigator.clipboard?.writeText(obj.transcript).catch(() => {});
+              PS.toast('已复制视频转写原文', 'good');
+            }
+          });
+          readBox.querySelector('#extractDouyinBtn')?.addEventListener('click', async e => {
+            const btn = e.currentTarget;
+            const obj = curObj();
+            if (!obj || !obj.awemeId) return;
+            const force = btn.dataset.force === '1';
+            const origTxt = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = '正在抓取热评并用 Whisper 转写…';
+            try {
+              const r = await PS.api('POST', '/api/source/saved/extract-douyin', {
+                aweme_id: obj.awemeId,
+                source_type: obj.sourceType || (obj.source === 'douyin_favorite' ? 'favorite' : 'like'),
+                force,
+              });
+              if (r.item) {
+                const idx = Number(savedSelKey.slice(2) || 0);
+                if (items[idx] && items[idx].awemeId === obj.awemeId) {
+                  Object.assign(items[idx], r.item);
+                }
+              }
+              savedCache.clear();
+              PS._savedDaily = null;
+              readBox.innerHTML = renderNoteReader(curObj());
+              bindReaderActs();
+              PS.toast(`提取完成：转写 ${r.transcriptLen || 0} 字 · 精选热评 ${r.commentsCount || 0} 条`, 'good');
+            } catch (err) {
+              PS.toast(err?.message || '提取失败，请检查专用 Chrome 与本机 Whisper', 'bad');
+              btn.disabled = false;
+              btn.textContent = origTxt;
+            }
+          });
+          readBox.querySelectorAll('[data-mcstate]').forEach(b => b.onclick = async () => {
+            const c = curObj();
+            if (!c) return;
+            const st = b.dataset.mcstate;
+            await PS.api('POST', '/api/source/moneycard-state', { id: c.id, state: st }).catch(() => {});
+            c.state = st;
+            readBox.innerHTML = renderMoneyCardReader(c);
+            bindReaderActs();
+            PS.toast(st === 'ok' ? '已标记「通过」' : st === 'out' ? '已标记「不要」' : '已改回等审', 'good');
+          });
+        };
+
+        listBox.addEventListener('click', e => {
+          if (e.target.closest('[data-ext]')) return;
+          const row = e.target.closest('[data-skey]');
+          if (!row) return;
+          savedSelKey = row.dataset.skey;
+          listBox.querySelectorAll('.src-row.on').forEach(el => el.classList.remove('on'));
+          row.classList.add('on');
+          const obj = curObj();
+          readBox.innerHTML = savedSelKey.startsWith('c:') ? renderMoneyCardReader(obj) : renderNoteReader(obj);
+          readBox.scrollTop = 0;
+          bindReaderActs();
+        });
+        main.querySelector('#srcDay')?.addEventListener('change', e => {
+          savedDay = e.target.value;
+          savedSelKey = '';
+          PS.pages.source('saved', savedDay);
+        });
         bindReaderActs();
-      });
-      main.querySelector('#srcDay')?.addEventListener('change', e => {
-        savedDay = e.target.value;
-        savedSelKey = '';
-        location.hash = `#source/saved/${encodeURIComponent(savedDay)}`;
-      });
-      bindReaderActs();
+      }
     } else if (srcTab !== 'dev') {
       const list = srcTab === 'obsidian' ? (PS.S.obsidianNotes || []) : (PS.S.sources[srcTab] || []);
       main.querySelector('#srcList')?.addEventListener('click', e => {

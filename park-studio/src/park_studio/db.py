@@ -304,6 +304,31 @@ CREATE TABLE IF NOT EXISTS benchmark_items (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS douyin_saved_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    aweme_id TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'like',
+    title TEXT NOT NULL DEFAULT '',
+    desc TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    author_sec_uid TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    digg_count INTEGER NOT NULL DEFAULT 0,
+    comment_count INTEGER NOT NULL DEFAULT 0,
+    collect_count INTEGER NOT NULL DEFAULT 0,
+    share_count INTEGER NOT NULL DEFAULT 0,
+    create_time INTEGER NOT NULL DEFAULT 0,
+    day TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL DEFAULT '',
+    play_url TEXT NOT NULL DEFAULT '',
+    transcript TEXT NOT NULL DEFAULT '',
+    comments_json TEXT NOT NULL DEFAULT '[]',
+    extracted_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(aweme_id, source_type)
+);
+
 CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL

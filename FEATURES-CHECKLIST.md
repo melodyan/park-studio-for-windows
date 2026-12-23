@@ -19,7 +19,7 @@
 
 ## 二、选题与写稿（Topic · `#source` / `#feed` / `#pool` / `#write` / `#audit` / `#scripts`）
 
-- [ ] **F-07｜AI 日报 / 搞钱日报 / 开发日报（`#source`）**：按天读取 Obsidian 里的 AI 日报快讯与深读、搞钱 Pete 卡片（支持状态标记）、个人收藏与本地 Git 开发日报（`/api/source/*`）
+- [ ] **F-07｜AI 日报 / 个人收藏（抖音喜欢与收藏）/ 开发日报（`#source`）**：按天读取 Obsidian 里的 AI 日报快讯与深读、本地 Git 开发日报；并在「个人收藏（`#source/saved`）」支持通过专用 Chrome CDP 一键同步当前登录抖音号的**「喜欢」与「收藏」视频列表**（`POST /api/source/saved/sync-douyin`），支持来源与日期筛选、单条按需提取**本机 Whisper 完整口播转写原文 + 评论区精选 Top 20 热评**（`POST /api/source/saved/extract-douyin`），并一键打包文案/原文/热评加入选题池（`/api/source/*`）
 - [ ] **F-08｜对标账号库与爆款榜（`#feed`）**：添加/解析/删除对标账号、批量同步近况、按「几倍平时播放」排序、导入本地对标库（`/api/benchmarks/*`）
 - [ ] **F-09｜单条爆款链接 7 角度拆解**：粘贴任意 YouTube / B 站 / 抖音 / X 链接，通过 `yt-dlp` 拉字幕（无字幕自动下载音轨走本地 Whisper），AI 按 7 个角度拆解并可直接转选题（`POST /api/benchmarks/from-url`、`POST /api/benchmarks/teardown`）
 - [ ] **F-10｜选题池管理（`#pool`）**：新建/编辑/阶段推进/归档选题（`/api/topics`）
@@ -52,7 +52,7 @@
   - 另支持为 IG/Meta/LinkedIn 生成纯英文杂志图文卡（`POST /api/publish/{id}/generate-covers`）
 - [ ] **F-24｜12 平台中英文案与话题适配**：国内 6 平台（抖音/小红书/B站/视频号/公众号）中文、海外 6 平台（YouTube/X/TikTok/IG/Threads/LinkedIn/Meta）按策略转写英文/图文/短帖，支持分平台微调与保存默认固定标签（`/api/publish/{id}/localize`、`/platform-copy`）
 - [ ] **F-25｜一键打开工程目录**：在打包页直接调用 Windows 资源管理器打开对应成片/上传文件夹（`POST /api/system/open-folder`）
-- [ ] **F-26｜专用 Chrome 自动填表发布（`#pub-confirm`）**：单平台或批量并行填表，支持断点续传（Checkpoint）、流式等封面、自动处理浏览器弹窗；**严格停在最终发布按钮前并截图留档**，由人工确认点击发出（`/api/publish/{id}/fill`、`/fill-batch`、`/checkpoints`、`/screenshot/{pid}`）
+- [ ] **F-26｜专用 Chrome 自动填表发布（`#pub-confirm`）**：单平台或批量并行填表（已针对抖音/小红书/微信视频号/微信公众号实测修复可见元素定位、短标题与标签防截断、0 字节视频拦截、微信视频号自动取消定位为「不显示位置」），支持断点续传（Checkpoint）、流式等封面、自动处理浏览器弹窗；**严格停在最终发布按钮前并截图留档**，由人工确认点击发出（`/api/publish/{id}/fill`、`/fill-batch`、`/checkpoints`、`/screenshot/{pid}`）
 - [ ] **F-27｜官方平台 CLI 发布通道（可选）**：如已安装并授权 `douyin-open-cli`，优先走官方 CLI 通道并保留人工确认红线，否则平滑回退 Chrome CDP（`/api/publish/{id}/commit-cli`、`/api/cli-adapters`）
 - [ ] **F-28｜自动取链与已发矩阵（`#pub-sent`）**：发布后自动从各平台抓取作品链接回填、支持手动标记状态/补链，查看全平台发布矩阵与日历（`/api/publish/{id}/sync`、`/mark`）
 

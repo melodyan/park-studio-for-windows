@@ -1424,11 +1424,44 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             raise HTTPException(404, "找不到这一条日报快讯")
         return item
 
-    # ---------- 搞钱日报（Pete 卡 + 收藏按天一期） & 开发日报（本地 Git 变更） ----------
+    # ---------- 搞钱日报（Pete 卡 + 收藏 + 抖音喜欢/收藏） & 开发日报（本地 Git 变更） ----------
     @app.get("/api/source/saved")
-    def get_saved_daily_api(day: str | None = None) -> dict[str, Any]:
+    def get_saved_daily_api(day: str | None = None, source: str | None = None) -> dict[str, Any]:
         cfg = config.load_config()
-        return dailies.get_saved_daily(day, conn=conn, cfg=cfg)
+        return dailies.get_saved_daily(day, conn=conn, cfg=cfg, source=source)
+
+    @app.post("/api/source/saved/sync-douyin")
+    async def sync_douyin_saved_api(max_likes: int = 60, max_favorites: int = 60) -> dict[str, Any]:
+        cfg = config.load_config()
+        res = await dailies.sync_douyin_saved_cdp(
+            conn,
+            cfg=cfg,
+            max_likes=max(10, min(max_likes, 120)),
+            max_favorites=max(10, min(max_favorites, 120)),
+        )
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("error") or "同步抖音喜欢/收藏失败")
+        res["savedDaily"] = dailies.get_saved_daily("all", conn=conn, cfg=cfg)
+        return res
+
+    @app.post("/api/source/saved/extract-douyin")
+    async def extract_douyin_saved_api(payload: dict[str, Any]) -> dict[str, Any]:
+        aweme_id = str(payload.get("aweme_id") or payload.get("awemeId") or "").strip()
+        source_type = str(payload.get("source_type") or payload.get("sourceType") or "like").strip()
+        force = bool(payload.get("force", False))
+        if not aweme_id:
+            raise HTTPException(400, "缺少 aweme_id")
+        cfg = config.load_config()
+        res = await dailies.extract_douyin_saved_detail(
+            conn,
+            aweme_id,
+            source_type=source_type,
+            cfg=cfg,
+            force=force,
+        )
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("error") or "提取原文与评论失败")
+        return res
 
     @app.post("/api/source/moneycard-state")
     def set_moneycard_state_api(req: MoneyCardStateReq) -> dict[str, Any]:

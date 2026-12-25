@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import ai, config, db, materials, projects, publisher, videocut
+from . import ai, config, db, events, materials, projects, publisher, videocut
 
 _IS_WIN = sys.platform.startswith("win")
 CN = timezone(timedelta(hours=8))
@@ -150,7 +150,10 @@ def check_env(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "effective": eff_backend,
             "model": str(cfg.get("cutAgentModel") or ""),
             "cmd": str(cfg.get("cutAgentCmd") or ""),
+            "dispatchMode": str(cfg.get("cutAgentDispatchMode") or "orca"),
+            "orcaAgent": str(cfg.get("cutAgentOrcaAgent") or "antigravity"),
         },
+        "orca": ai.detect_orca(),
         "fixes": fixes,
     }
 
@@ -602,16 +605,18 @@ def land_into_publish_project(
     title: str,
     rendered_mp4: Path,
     transcript_text: str = "",
+    ep_dir: Path | None = None,
+    extra_publish_json: dict[str, Any] | None = None,
     cfg: dict[str, Any] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """把成片落盘到统一标准工程目录 <projectRoot>/YYYY-MM-DD_<标题>/final/上传/ 并自动导入发布工作台（顺带透传转写逐字稿）。"""
+    """把成片落盘到统一标准工程目录 <projectRoot>/YYYY-MM-DD_<标题>/final/上传/ 并自动导入发布工作台（顺带透传逐字稿与上游元信息）。"""
     cfg = cfg or config.load_config()
     _log = log or (lambda _m: None)
-    folder = projects.scaffold_episode_dir(title, cfg=cfg)
+    folder = Path(ep_dir).expanduser().resolve() if ep_dir else projects.scaffold_episode_dir(title, cfg=cfg)
     upload_dir = folder / "final" / "上传"
     upload_dir.mkdir(parents=True, exist_ok=True)
-    target_mp4 = upload_dir / "视频（抖音、视频号、小红书、B站、YouTube）.mp4"
+    target_mp4 = upload_dir / "视频（全平台）.mp4"
     if rendered_mp4.resolve() != target_mp4.resolve():
         shutil.copy2(rendered_mp4, target_mp4)
     copy_txt = upload_dir / "文案.txt"
@@ -621,14 +626,559 @@ def land_into_publish_project(
     _log(f"已落盘到统一工程目录：{target_mp4}")
     imported = publisher.import_from_project_dir(conn, str(folder), cfg=cfg)
     ep = imported["episode"]
+    pj = {**(ep.get("publishJson") or {})}
+    changed = False
     if clean_tr:
-        pj = {**(ep.get("publishJson") or {}), "transcript": clean_tr[:6000]}
-        packed = publisher.pack_episode(conn, ep["id"], publish_json=pj)
+        pj["transcript"] = clean_tr[:6000]
+        changed = True
+    if extra_publish_json:
+        for k, v in extra_publish_json.items():
+            if v is not None and v != "":
+                pj[k] = v
+                changed = True
+    if changed:
+        packed = publisher.pack_episode(conn, ep["id"], video_path=str(target_mp4), publish_json=pj)
         ep = packed["episode"]
-    _log(f"已自动载入发布工作台（EP{ep['episode']}），可直接选标题、出封面并一键填表！")
+        try:
+            (upload_dir / "publish.json").write_text(json.dumps(ep.get("publishJson") or pj, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+    _log(f"已自动载入发布工作台（EP{ep['episode']}），可直接衔接封面生成与自动发布！")
     return {
         "folder": str(folder),
         "videoPath": str(target_mp4),
+        "publishEpisode": ep,
+    }
+
+
+def render_agent_cut_prompt(
+    template: str,
+    *,
+    video_path: str,
+    title: str = "",
+    script_path: str = "",
+    output_path: str = "",
+    doc_path: str = "",
+) -> str:
+    """用真实路径替换视频剪辑提示词模板中的变量（完全保留用户原文措辞与风格）。"""
+    tpl = (template or "").strip() or config.DEFAULT_CUT_AGENT_PROMPT
+    vp = (video_path or "").strip()
+    repls = {
+        "{{video_path}}": vp,
+        "${video_path}": vp,
+        "${此处填入视频文件的具体文件路径}": vp,
+        "{{title}}": (title or "").strip(),
+        "${title}": (title or "").strip(),
+        "{{script_path}}": (script_path or "").strip(),
+        "${script_path}": (script_path or "").strip(),
+        "{{output_path}}": (output_path or "").strip(),
+        "${output_path}": (output_path or "").strip(),
+        "{{doc_path}}": (doc_path or "").strip(),
+        "${doc_path}": (doc_path or "").strip(),
+    }
+    out = tpl
+    had_video_placeholder = any(ph in tpl for ph in ("{{video_path}}", "${video_path}", "${此处填入视频文件的具体文件路径}"))
+    for k, v in repls.items():
+        if k in out:
+            out = out.replace(k, v)
+    if vp and not had_video_placeholder and vp not in out:
+        out = f"{vp}\n\n{out}"
+    return out
+
+
+def build_agent_cut_coupling_footer(
+    *,
+    cut_id: int,
+    output_video: Path,
+    doc_path: Path,
+    result_path: Path,
+    script_path: Path | None = None,
+    api_base: str = "http://127.0.0.1:8792",
+) -> str:
+    """生成轻量级工作台落盘与衔接约定（只约定文件路径与回调，绝不干涉 Agent 的审美、创意或工具选择）。"""
+    lines = [
+        "---",
+        "【Park Studio 工作台落盘与衔接约定（仅约定输出路径以便衔接后续封面生成与自动发布，绝不限制你的剪辑创意、审美与实现方式）】",
+        f"1. 最终成片 MP4 请直接输出到：{output_video}（H.264 + AAC，建议带 -movflags +faststart）",
+        f"2. 详细剪辑手法文档请保存为 Markdown 文件：{doc_path}",
+    ]
+    if script_path and script_path.is_file():
+        lines.append(f"3. 本期定稿口播稿路径（仅作专有名词/事实核对参考，不限制你的剪辑发挥）：{script_path}")
+        next_idx = 4
+    else:
+        next_idx = 3
+    lines.append(
+        f"{next_idx}. 剪辑完成并落盘后，请顺手将结果回传给工作台（任选其一，或直接落盘到上述路径工作台也会自动识别）：\n"
+        f"   - 写入 JSON 回执到 {result_path}（字段：output_video、doc_path、summary）；\n"
+        f"   - 或调用本机回调接口：POST {api_base}/api/cut/{cut_id}/agent-complete（JSON 体含 output_video、doc_path、summary），"
+        "或调用 MCP 工具 studio_complete_agent_cut。"
+    )
+    return "\n".join(lines)
+
+
+def _lookup_upstream_topic(conn: sqlite3.Connection, *, topic_id: int | None, title: str) -> dict[str, Any]:
+    """从 topics 表回查 Step 1-2 的定稿正文、选定 Hook 与审稿建议，打通上游耦合。"""
+    row = None
+    if topic_id:
+        row = conn.execute("SELECT * FROM topics WHERE id=?", (int(topic_id),)).fetchone()
+    if row is None and (title or "").strip():
+        row = conn.execute(
+            "SELECT * FROM topics WHERE trash=0 AND title=? ORDER BY updated_at DESC LIMIT 1",
+            (title.strip(),),
+        ).fetchone()
+    if row is None:
+        return {"topic_id": None, "title": title, "script_body": "", "hooks": [], "picked_hook": 0, "audit": {}}
+    try:
+        hooks = json.loads(row["hooks_json"] or "[]")
+    except Exception:
+        hooks = []
+    try:
+        audit = json.loads(row["audit_json"] or "{}")
+    except Exception:
+        audit = {}
+    return {
+        "topic_id": int(row["id"]),
+        "title": str(row["title"] or title),
+        "script_body": str(row["body"] or ""),
+        "hooks": hooks if isinstance(hooks, list) else [],
+        "picked_hook": int(row["picked_hook"] or 0),
+        "audit": audit if isinstance(audit, dict) else {},
+    }
+
+
+def prepare_agent_cut_workspace(
+    conn: sqlite3.Connection,
+    *,
+    cut_id: int,
+    video_path: str,
+    title: str = "",
+    prompt_text: str = "",
+    include_coupling_footer: bool = True,
+    api_base: str = "http://127.0.0.1:8792",
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """为「Agent 全权剪辑」秒级初始化统一工程目录、上游定稿文件与提示词任务包（不做本机语音预转写）。"""
+    cfg = cfg or config.load_config()
+    row = conn.execute("SELECT * FROM cut_projects WHERE id=?", (cut_id,)).fetchone()
+    if not row:
+        raise CutError("剪辑工程不存在")
+
+    vp_str = (video_path or str(row["source_file"] or "")).strip()
+    if not vp_str:
+        raise CutError("请先选择或填写本机原片路径（.mp4 / .mov）")
+    vp = Path(vp_str).expanduser().resolve()
+    vinfo = probe_video(vp)
+
+    clean_title = (title or str(row["title"] or "") or vp.stem).strip()
+    upstream = _lookup_upstream_topic(conn, topic_id=row["topic_id"], title=clean_title)
+    script_body = upstream["script_body"]
+
+    # 优先沿用当前剪辑工程已创建的目录（避免跨天或改标题重复建空目录）
+    existing_dir: Path | None = None
+    meta_row = conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_meta:{cut_id}",)).fetchone()
+    prev_meta = json.loads(meta_row["v"]) if meta_row else {}
+    prev_folder = str(prev_meta.get("agentFolder") or prev_meta.get("publishFolder") or "").strip()
+    if prev_folder:
+        cand = Path(prev_folder).expanduser()
+        if cand.is_dir() and projects._safe_slug(clean_title) in cand.name:
+            existing_dir = cand
+
+    ep_dir = existing_dir or projects.scaffold_episode_dir(clean_title, script_body=script_body, cfg=cfg)
+    for sub in ("analysis", "subtitles", "final/上传"):
+        (ep_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    script_path = ep_dir / "拍摄提纲.md"
+    if script_body.strip():
+        script_path.write_text(f"# {clean_title}\n\n{script_body.strip()}\n", encoding="utf-8")
+
+    output_video = ep_dir / "final" / "上传" / "视频（全平台）.mp4"
+    doc_path = ep_dir / "analysis" / "剪辑手法文档.md"
+    result_path = ep_dir / "analysis" / "agent-cut-result.json"
+    brief_path = ep_dir / "analysis" / "agent-cut-brief.json"
+    prompt_path = ep_dir / "analysis" / "agent-cut-prompt.md"
+
+    base_tpl = (prompt_text or "").strip() or str(cfg.get("cutAgentPromptTemplate") or config.DEFAULT_CUT_AGENT_PROMPT)
+    user_prompt = render_agent_cut_prompt(
+        base_tpl,
+        video_path=str(vp),
+        title=clean_title,
+        script_path=str(script_path) if script_path.is_file() else "",
+        output_path=str(output_video),
+        doc_path=str(doc_path),
+    )
+    footer = build_agent_cut_coupling_footer(
+        cut_id=cut_id,
+        output_video=output_video,
+        doc_path=doc_path,
+        result_path=result_path,
+        script_path=script_path if script_path.is_file() else None,
+        api_base=api_base,
+    )
+    already_has_contract = str(output_video) in user_prompt or "Park Studio 工作台落盘与衔接约定" in user_prompt
+    full_prompt = f"{user_prompt}\n\n{footer}" if (include_coupling_footer and not already_has_contract) else user_prompt
+
+    brief_payload = {
+        "schema": "park-studio/agent-cut-brief/v1",
+        "cut_id": cut_id,
+        "episode": int(row["episode"]),
+        "topic_id": upstream["topic_id"],
+        "title": clean_title,
+        "source_video": str(vp),
+        "video_info": vinfo,
+        "script_path": str(script_path) if script_path.is_file() else "",
+        "script_chars": len(re.sub(r"\s+", "", script_body)),
+        "output_video": str(output_video),
+        "doc_path": str(doc_path),
+        "result_path": str(result_path),
+        "ep_dir": str(ep_dir),
+        "callback_url": f"{api_base.rstrip('/')}/api/cut/{cut_id}/agent-complete",
+        "user_prompt": user_prompt,
+        "full_prompt": full_prompt,
+        "created_at": db.now_iso(),
+    }
+    brief_path.write_text(json.dumps(brief_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    prompt_path.write_text(full_prompt, encoding="utf-8")
+
+    conn.execute(
+        "UPDATE cut_projects SET topic_id=?, title=?, source_file=?, duration=?, status='cutting', updated_at=? WHERE id=?",
+        (upstream["topic_id"] or row["topic_id"], clean_title, str(vp), vinfo["durationText"], db.now_iso(), cut_id),
+    )
+    conn.commit()
+    return {
+        "cutId": cut_id,
+        "episode": int(row["episode"]),
+        "topicId": upstream["topic_id"],
+        "title": clean_title,
+        "sourceVideo": str(vp),
+        "videoInfo": vinfo,
+        "epDir": str(ep_dir),
+        "outputVideo": str(output_video),
+        "docPath": str(doc_path),
+        "resultPath": str(result_path),
+        "briefPath": str(brief_path),
+        "promptPath": str(prompt_path),
+        "scriptPath": str(script_path) if script_path.is_file() else "",
+        "scriptBody": script_body,
+        "scriptChars": len(re.sub(r"\s+", "", script_body)),
+        "userPrompt": user_prompt,
+        "couplingFooter": footer,
+        "fullPrompt": full_prompt,
+        "brief": brief_payload,
+    }
+
+
+def ensure_faststart(mp4_path: Path, *, log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """校验 MP4 是否已 faststart；若未满足则 1 秒无损 -c copy -movflags +faststart 自动补齐。"""
+    _log = log or (lambda _m: None)
+    info = publisher.check_mp4_faststart(mp4_path)
+    if not info.get("exists") or info.get("faststart"):
+        return info
+    ff = _which("ffmpeg")
+    if not ff:
+        return info
+    tmp_path = mp4_path.with_name(f".{mp4_path.stem}.faststart.mp4")
+    try:
+        _log("检测到成片缺少 faststart，正在 1 秒无损补齐 -movflags +faststart…")
+        r = _run([ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(mp4_path), "-c", "copy", "-movflags", "+faststart", str(tmp_path)], timeout=180)
+        if r.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 10_000:
+            tmp_path.replace(mp4_path)
+            return publisher.check_mp4_faststart(mp4_path)
+    except Exception:
+        pass
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return publisher.check_mp4_faststart(mp4_path)
+
+
+def find_agent_cut_outputs(
+    ep_dir: Path,
+    *,
+    dispatched_at: float = 0.0,
+    expected_video: Path | None = None,
+    expected_doc: Path | None = None,
+    source_video: Path | None = None,
+) -> dict[str, Any]:
+    """扫描标准工程目录与可选回执，检测 Agent 是否已稳定落盘成片与剪辑手法文档。"""
+    folder = Path(ep_dir).expanduser()
+    if not folder.is_dir():
+        return {"ready": False, "writing": False, "videoPath": "", "docPath": "", "result": {}}
+
+    src_resolved = source_video.expanduser().resolve() if source_video and source_video.exists() else None
+    min_mtime = max(0.0, float(dispatched_at or 0.0) - 2.0)
+
+    # 1. 读取 agent-cut-result.json 回执（若有）
+    res_json: dict[str, Any] = {}
+    res_file = folder / "analysis" / "agent-cut-result.json"
+    if res_file.is_file() and (min_mtime <= 0 or res_file.stat().st_mtime >= min_mtime):
+        try:
+            parsed = json.loads(res_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                res_json = parsed
+        except Exception:
+            pass
+
+    # 2. 查找成片 MP4（优先回执 → 约定路径 → final/上传/*.mp4 → final/*.mp4 → 工程根目录新 .mp4）
+    video_cand: Path | None = None
+    explicit_candidates: list[Path] = []
+    if res_json.get("output_video"):
+        explicit_candidates.append(Path(str(res_json["output_video"])).expanduser())
+    if expected_video is not None:
+        explicit_candidates.append(expected_video)
+
+    for cand in explicit_candidates:
+        if cand.is_file() and cand.stat().st_size > 10_000:
+            if min_mtime <= 0 or cand.stat().st_mtime >= min_mtime:
+                video_cand = cand
+                break
+
+    if video_cand is None:
+        search_dirs = [folder / "final" / "上传", folder / "final", folder]
+        found_mp4s: list[Path] = []
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            for p in sdir.iterdir():
+                if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in (".mp4", ".mov"):
+                    continue
+                if src_resolved is not None and p.resolve() == src_resolved:
+                    continue
+                st = p.stat()
+                if st.st_size <= 10_000:
+                    continue
+                if min_mtime > 0 and st.st_mtime < min_mtime:
+                    continue
+                found_mp4s.append(p)
+            if found_mp4s:
+                break
+        if found_mp4s:
+            found_mp4s.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            video_cand = found_mp4s[0]
+
+    # 3. 查找详细剪辑手法文档（.md）
+    doc_cand: Path | None = None
+    doc_explicit: list[Path] = []
+    if res_json.get("doc_path"):
+        doc_explicit.append(Path(str(res_json["doc_path"])).expanduser())
+    if expected_doc is not None:
+        doc_explicit.append(expected_doc)
+    for cand in doc_explicit:
+        if cand.is_file() and cand.stat().st_size > 20:
+            if min_mtime <= 0 or cand.stat().st_mtime >= min_mtime:
+                doc_cand = cand
+                break
+    if doc_cand is None:
+        ignore_names = {"agent-cut-prompt.md", "拍摄提纲.md"}
+        md_cands: list[Path] = []
+        for sdir in (folder / "analysis", folder, folder / "final", folder / "final" / "上传"):
+            if not sdir.is_dir():
+                continue
+            for p in sdir.iterdir():
+                if p.is_file() and p.suffix.lower() == ".md" and p.name not in ignore_names and p.stat().st_size > 20:
+                    if min_mtime <= 0 or p.stat().st_mtime >= min_mtime:
+                        md_cands.append(p)
+        if md_cands:
+            md_cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            doc_cand = md_cands[0]
+
+    if video_cand is None:
+        return {
+            "ready": False,
+            "writing": False,
+            "videoPath": "",
+            "docPath": str(doc_cand) if doc_cand else "",
+            "result": res_json,
+        }
+
+    # 避免在 ffmpeg 仍在写入时提前导入：mtime 距今 < 1.5s 视为写入中
+    age_s = time.time() - video_cand.stat().st_mtime
+    if age_s < 1.5 and not res_json:
+        return {
+            "ready": False,
+            "writing": True,
+            "videoPath": str(video_cand),
+            "docPath": str(doc_cand) if doc_cand else "",
+            "result": res_json,
+        }
+
+    return {
+        "ready": True,
+        "writing": False,
+        "videoPath": str(video_cand),
+        "docPath": str(doc_cand) if doc_cand else "",
+        "result": res_json,
+    }
+
+
+def _plain_text_from_srt(srt_path: Path) -> str:
+    try:
+        plan = parse_srt(srt_path)
+        return "\n".join(str(ln.get("text") or "").strip() for ln in (plan.get("lines") or []) if str(ln.get("text") or "").strip())
+    except Exception:
+        return ""
+
+
+def complete_agent_cut(
+    conn: sqlite3.Connection,
+    *,
+    cut_id: int,
+    output_video: str = "",
+    doc_path: str = "",
+    final_transcript: str = "",
+    summary: str = "",
+    cover_frame_timestamps: list[float] | None = None,
+    cfg: dict[str, Any] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """统一收敛入口：验收 Agent 产出的成片与剪辑文档 → 补齐 faststart → 入库发布工作台（无缝衔接封面与自动发布）。"""
+    cfg = cfg or config.load_config()
+    _log = log or (lambda _m: None)
+    row = conn.execute("SELECT * FROM cut_projects WHERE id=?", (cut_id,)).fetchone()
+    if not row:
+        raise CutError("剪辑工程不存在")
+
+    meta_row = conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_meta:{cut_id}",)).fetchone()
+    meta: dict[str, Any] = json.loads(meta_row["v"]) if meta_row else {}
+    title = str(row["title"] or "未命名作品").strip()
+    upstream = _lookup_upstream_topic(conn, topic_id=row["topic_id"], title=title)
+
+    folder_raw = str(meta.get("agentFolder") or meta.get("publishFolder") or "").strip()
+    ep_dir = Path(folder_raw).expanduser().resolve() if folder_raw else projects.scaffold_episode_dir(title, script_body=upstream["script_body"], cfg=cfg)
+    ep_dir.mkdir(parents=True, exist_ok=True)
+
+    # 自动探测（若调用方未显式传路径）
+    scanned = find_agent_cut_outputs(
+        ep_dir,
+        dispatched_at=0.0,
+        expected_video=ep_dir / "final" / "上传" / "视频（全平台）.mp4",
+        expected_doc=ep_dir / "analysis" / "剪辑手法文档.md",
+        source_video=Path(str(row["source_file"])).expanduser() if row["source_file"] else None,
+    )
+    res_json = scanned.get("result") or {}
+
+    vp_str = (output_video or str(res_json.get("output_video") or "") or scanned.get("videoPath") or "").strip()
+    if not vp_str:
+        raise CutError(f"尚未在工程目录检测到新成片 MP4（目标路径：{ep_dir / 'final' / '上传' / '视频（全平台）.mp4'}）")
+    vp = Path(vp_str).expanduser().resolve()
+    if not vp.is_file():
+        raise CutError(f"找不到成片文件：{vp}")
+
+    vinfo = probe_video(vp)
+    upload_dir = ep_dir / "final" / "上传"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target_mp4 = upload_dir / "视频（全平台）.mp4"
+    if vp != target_mp4.resolve():
+        shutil.copy2(vp, target_mp4)
+        vp = target_mp4.resolve()
+
+    fs_info = ensure_faststart(vp, log=_log)
+
+    # 定位并读取 Agent 写的详细剪辑手法文档
+    dp_str = (doc_path or str(res_json.get("doc_path") or "") or scanned.get("docPath") or "").strip()
+    doc_file = Path(dp_str).expanduser().resolve() if dp_str else None
+    doc_content = ""
+    if doc_file and doc_file.is_file():
+        try:
+            doc_content = doc_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            doc_content = ""
+    elif doc_file is None:
+        dp_str = ""
+
+    # 逐字稿兜底链：回执 > final.srt > Step 1-2 定稿正文（绝不丢上游准确文字） > 拍摄提纲.md
+    tr_text = (final_transcript or str(res_json.get("final_transcript") or "")).strip()
+    if not tr_text:
+        for srt_cand in (ep_dir / "subtitles" / "final.srt", ep_dir / "subtitles" / "source.srt"):
+            if srt_cand.is_file():
+                tr_text = _plain_text_from_srt(srt_cand)
+                if tr_text:
+                    break
+    if not tr_text:
+        tr_text = upstream["script_body"].strip()
+    if not tr_text and (ep_dir / "拍摄提纲.md").is_file():
+        try:
+            tr_text = (ep_dir / "拍摄提纲.md").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+
+    clean_summary = (summary or str(res_json.get("summary") or res_json.get("edit_summary") or "")).strip()
+    if not clean_summary:
+        clean_summary = f"Agent 全权剪辑完成：{vinfo['durationText']} · {vinfo['width']}×{vinfo['height']} · {vinfo['sizeMb']} MB"
+
+    extra_pj: dict[str, Any] = {
+        "topic_id": upstream["topic_id"],
+        "cut_id": cut_id,
+        "edit_engine": "agent_full",
+        "script_body": upstream["script_body"][:6000] if upstream["script_body"] else "",
+        "agent_doc_path": str(doc_file) if (doc_file and doc_file.is_file()) else "",
+        "agent_edit_summary": clean_summary[:600],
+    }
+    ts_list = cover_frame_timestamps if cover_frame_timestamps is not None else res_json.get("cover_frame_timestamps")
+    if isinstance(ts_list, list) and ts_list:
+        extra_pj["cover_frame_timestamps"] = [float(x) for x in ts_list if isinstance(x, (int, float))][:6]
+
+    landed = land_into_publish_project(
+        conn,
+        title=title,
+        rendered_mp4=vp,
+        transcript_text=tr_text,
+        ep_dir=ep_dir,
+        extra_publish_json=extra_pj,
+        cfg=cfg,
+        log=_log,
+    )
+    ep = landed["publishEpisode"]
+
+    ts_now = db.now_iso()
+    conn.execute("UPDATE cut_projects SET status='done', updated_at=? WHERE id=?", (ts_now, cut_id))
+    new_meta = {
+        **meta,
+        "mode": "agent",
+        "outputPath": landed["videoPath"],
+        "publishFolder": landed["folder"],
+        "agentFolder": landed["folder"],
+        "agentStatus": "done",
+        "agentDocPath": str(doc_file) if (doc_file and doc_file.is_file()) else "",
+        "agentDocContent": doc_content[:24000],
+        "agentSummary": clean_summary,
+        "agentOutputInfo": vinfo,
+        "publishEpisodeId": ep["id"],
+        "completedAt": ts_now,
+    }
+    conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", (f"cut_meta:{cut_id}", json.dumps(new_meta, ensure_ascii=False)))
+
+    # 若 SOP active item 与本期一致，同步推进其状态与 episodeId
+    wf_row = conn.execute("SELECT v FROM kv WHERE k='workflow_active_item'").fetchone()
+    if wf_row and wf_row["v"]:
+        try:
+            wf_item = json.loads(wf_row["v"])
+            if isinstance(wf_item, dict) and (wf_item.get("cutId") == cut_id or wf_item.get("title") == title):
+                wf_item["episodeId"] = ep["id"]
+                wf_item["outputPath"] = landed["videoPath"]
+                wf_item["editEngineUsed"] = "agent_full"
+                wf_item["updatedAt"] = ts_now
+                conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('workflow_active_item', ?)", (json.dumps(wf_item, ensure_ascii=False),))
+        except Exception:
+            pass
+
+    conn.commit()
+    db.log_event(conn, f"EP{ep['episode']}", "Agent 全权剪辑", "成片验收并入库发布台", f"{vinfo['durationText']} · {vinfo['sizeMb']}MB")
+    events.BUS.publish("agent_cut_done", {
+        "cutId": cut_id,
+        "episodeId": ep["id"],
+        "videoPath": landed["videoPath"],
+        "docPath": new_meta["agentDocPath"],
+        "toast": f"Agent 剪辑完成并已入库 EP{ep['episode']}，可直接去生成封面与自动发布！",
+    })
+    return {
+        "ok": True,
+        "cutId": cut_id,
+        "folder": landed["folder"],
+        "videoPath": landed["videoPath"],
+        "videoInfo": vinfo,
+        "faststart": fs_info,
+        "docPath": new_meta["agentDocPath"],
+        "docContent": doc_content,
+        "summary": clean_summary,
         "publishEpisode": ep,
     }
 

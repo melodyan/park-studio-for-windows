@@ -44,6 +44,7 @@ class LifecycleArchiveReq(BaseModel):
 
 
 class CutUpdate(BaseModel):
+    topic_id: int | None = None
     title: str | None = None
     density: str | None = None
     burn_subs: bool | None = None
@@ -54,6 +55,32 @@ class CutUpdate(BaseModel):
     shots: list[dict[str, Any]] | None = None
     status: str | None = None
     reset_media: bool = False
+
+
+class CutAgentPrepareReq(BaseModel):
+    video_path: str = ""
+    title: str = ""
+    prompt_text: str = ""
+    include_coupling_footer: bool = True
+
+
+class CutAgentDispatchReq(BaseModel):
+    video_path: str = ""
+    title: str = ""
+    prompt_text: str = ""
+    include_coupling_footer: bool = True
+    dispatch_mode: str = ""   # orca | cli（留空读 config）
+    orca_agent: str = ""      # antigravity | codex | dsh（留空读 config）
+    focus_orca: bool = True
+    revision_note: str = ""   # 非空时向同一会话追发返工修改指令
+
+
+class CutAgentCompleteReq(BaseModel):
+    output_video: str = ""
+    doc_path: str = ""
+    final_transcript: str = ""
+    summary: str = ""
+    cover_frame_timestamps: list[float] | None = None
 
 
 class CutImportMediaReq(BaseModel):
@@ -561,7 +588,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                     **(
                         json.loads(r["v"])
                         if (r := conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_meta:{cuts[0]['id']}",)).fetchone())
-                        else {"mode": "rough", "dropIdx": [], "pauseS": 0.8, "srtPath": "", "outputPath": "", "publishFolder": "", "hasRealTranscript": False}
+                        else {"mode": "agent", "dropIdx": [], "pauseS": 0.8, "srtPath": "", "outputPath": "", "publishFolder": "", "hasRealTranscript": False}
                     ),
                 }
                 if cuts
@@ -1793,7 +1820,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     def _load_cut_meta(cut_id: int) -> dict[str, Any]:
         r = conn.execute("SELECT v FROM kv WHERE k=?", (f"cut_meta:{cut_id}",)).fetchone()
         if not r:
-            return {"mode": "rough", "dropIdx": [], "pauseS": 0.8, "srtPath": "", "outputPath": "", "publishFolder": "", "videoInfo": None, "hasRealTranscript": False}
+            return {"mode": "agent", "dropIdx": [], "pauseS": 0.8, "srtPath": "", "outputPath": "", "publishFolder": "", "videoInfo": None, "hasRealTranscript": False}
         try:
             d = json.loads(r["v"])
             return d if isinstance(d, dict) else {}
@@ -1839,6 +1866,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         if not row:
             raise HTTPException(404, "剪辑工程不存在")
         ts = db.now_iso()
+        topic_id = req.topic_id if req.topic_id is not None else row["topic_id"]
         title = req.title if req.title is not None else row["title"]
         density = req.density if req.density is not None else row["density"]
         burn_subs = int(req.burn_subs) if req.burn_subs is not None else row["burn_subs"]
@@ -1848,10 +1876,10 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         if req.reset_media:
             conn.execute(
                 """UPDATE cut_projects
-                   SET title=?, source_file='', duration='', density=?, burn_subs=?,
+                   SET topic_id=?, title=?, source_file='', duration='', density=?, burn_subs=?,
                        hook_idx_json='[]', lines_json='[]', shots_json='[]', status='cutting', updated_at=?
                    WHERE id=?""",
-                (title, density, burn_subs, ts, cut_id),
+                (topic_id, title, density, burn_subs, ts, cut_id),
             )
             conn.commit()
             _save_cut_meta(conn, cut_id, {
@@ -1861,12 +1889,24 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 "hasRealTranscript": False,
                 "outputPath": "",
                 "publishFolder": "",
+                "agentFolder": "",
+                "agentStatus": "idle",
+                "agentTransport": "",
+                "agentBackend": "",
+                "agentSessionId": "",
+                "agentResumeCmd": "",
+                "agentDocPath": "",
+                "agentDocContent": "",
+                "agentSummary": "",
+                "agentDispatchedAt": 0,
+                "agentOutputInfo": None,
+                "publishEpisodeId": None,
                 **({"mode": req.mode} if req.mode is not None else {}),
             })
             return _full_cut(cut_id)
         conn.execute(
-            "UPDATE cut_projects SET title=?, density=?, burn_subs=?, hook_idx_json=?, shots_json=?, status=?, updated_at=? WHERE id=?",
-            (title, density, burn_subs, hook_idx_json, shots_json, status, ts, cut_id),
+            "UPDATE cut_projects SET topic_id=?, title=?, density=?, burn_subs=?, hook_idx_json=?, shots_json=?, status=?, updated_at=? WHERE id=?",
+            (topic_id, title, density, burn_subs, hook_idx_json, shots_json, status, ts, cut_id),
         )
         conn.commit()
         meta_patch: dict[str, Any] = {}
@@ -2204,6 +2244,340 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         if not job:
             raise HTTPException(404, "找不到该剪辑任务")
         return job
+
+    # ---------- Agent 全权剪辑（不做本机转写 · 模板自动填充 · 会话持久化 · 成片与文档自动耦合入库） ----------
+    @app.get("/api/cut/{cut_id}/agent-brief")
+    def api_cut_agent_brief(cut_id: int) -> dict[str, Any]:
+        cut = _full_cut(cut_id)
+        folder = str(cut.get("agentFolder") or cut.get("publishFolder") or "").strip()
+        if folder:
+            bf = Path(folder).expanduser() / "analysis" / "agent-cut-brief.json"
+            if bf.is_file():
+                try:
+                    return {"ok": True, "briefPath": str(bf), "brief": json.loads(bf.read_text(encoding="utf-8")), "cutProject": cut}
+                except Exception:
+                    pass
+        return {"ok": True, "briefPath": "", "brief": None, "cutProject": cut}
+
+    @app.post("/api/cut/{cut_id}/agent-prepare")
+    def api_cut_agent_prepare(cut_id: int, req: CutAgentPrepareReq | None = None) -> dict[str, Any]:
+        r = req or CutAgentPrepareReq()
+        cfg = config.load_config()
+        try:
+            ws = cutter.prepare_agent_cut_workspace(
+                conn,
+                cut_id=cut_id,
+                video_path=r.video_path,
+                title=r.title,
+                prompt_text=r.prompt_text,
+                include_coupling_footer=r.include_coupling_footer,
+                cfg=cfg,
+            )
+        except cutter.CutError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        _save_cut_meta(conn, cut_id, {
+            "mode": "agent",
+            "videoInfo": ws["videoInfo"],
+            "agentFolder": ws["epDir"],
+            "agentOutputTarget": ws["outputVideo"],
+            "agentDocTarget": ws["docPath"],
+            "agentPromptDraft": ws["userPrompt"],
+            "agentCouplingFooter": ws["couplingFooter"],
+        })
+        return {"ok": True, "workspace": ws, "cutProject": _full_cut(cut_id)}
+
+    @app.post("/api/cut/{cut_id}/agent-dispatch")
+    def api_cut_agent_dispatch(cut_id: int, req: CutAgentDispatchReq) -> dict[str, Any]:
+        import time as _time
+
+        cfg = config.load_config()
+        meta = _load_cut_meta(cut_id)
+        rev_note = (req.revision_note or "").strip()
+
+        # 追发修改意见到已有持久化会话（Orca 或 CLI）
+        if rev_note:
+            prev_sid = str(meta.get("agentSessionId") or "").strip()
+            prev_transport = str(meta.get("agentTransport") or "").strip()
+            ep_dir_s = str(meta.get("agentFolder") or meta.get("publishFolder") or "").strip()
+            if not prev_sid or not ep_dir_s:
+                raise HTTPException(400, "当前没有可复用的剪辑会话，请直接发起新的 Agent 剪辑任务")
+            ep_dir = Path(ep_dir_s).expanduser().resolve()
+            out_video = ep_dir / "final" / "上传" / "视频（全平台）.mp4"
+            doc_path = ep_dir / "analysis" / "剪辑手法文档.md"
+            rev_prompt = (
+                f"请基于上一次剪辑结果继续修改：\n{rev_note}\n\n"
+                f"修改完成后仍输出成片到 {out_video}，并同步更新详细剪辑文档 {doc_path}，"
+                f"最后回调 POST http://127.0.0.1:8792/api/cut/{cut_id}/agent-complete（或直接落盘等待工作台自动检测）。"
+            )
+            rev_file = ep_dir / "analysis" / "agent-cut-revision.md"
+            now_ts = _time.time()
+
+            if prev_transport == "orca":
+                try:
+                    sent = ai.send_orca_agent_message(prev_sid, rev_prompt, prompt_file=rev_file)
+                except ai.AIError as exc:
+                    raise HTTPException(502, str(exc)) from exc
+                _save_cut_meta(conn, cut_id, {
+                    "agentStatus": "running",
+                    "agentDispatchedAt": now_ts,
+                    "agentLastRevision": rev_note,
+                })
+                db.log_event(conn, f"CUT#{cut_id}", "Orca Agent", "追发剪辑修改意见", rev_note[:44])
+                return {"ok": True, "transport": "orca", "sessionId": prev_sid, "sent": sent, "cutProject": _full_cut(cut_id)}
+
+            # CLI 持久化会话追发（后台任务）
+            row = conn.execute("SELECT * FROM cut_projects WHERE id=?", (cut_id,)).fetchone()
+            src_parent = Path(str(row["source_file"])).expanduser().parent if (row and row["source_file"]) else ep_dir
+            _save_cut_meta(conn, cut_id, {"agentStatus": "running", "agentDispatchedAt": now_ts, "agentLastRevision": rev_note})
+
+            def run_cli_rev(log_fn) -> dict[str, Any]:
+                log_fn(f"正在向原剪辑会话（{prev_sid}）追发修改意见…")
+                res = ai.run_agent_cut_persistent(
+                    rev_prompt,
+                    cwd=ep_dir,
+                    extra_dirs=[src_parent],
+                    resume_id=prev_sid,
+                    prompt_file=rev_file,
+                    cfg=cfg,
+                    timeout=900,
+                )
+                log_fn(f"Agent 修改完成（{res['backend']}/{res['model']}），正在验收新成片…")
+                c2 = db.connect(db_file)
+                try:
+                    _save_cut_meta(c2, cut_id, {
+                        "agentSessionId": res.get("sessionId") or prev_sid,
+                        "agentResumeCmd": res.get("resumeCmd") or meta.get("agentResumeCmd") or "",
+                        "agentReply": (res.get("text") or "")[:12000],
+                    })
+                    found = cutter.find_agent_cut_outputs(ep_dir, dispatched_at=now_ts, expected_video=out_video, expected_doc=doc_path)
+                    if found.get("videoPath"):
+                        comp = cutter.complete_agent_cut(c2, cut_id=cut_id, output_video=found["videoPath"], doc_path=found.get("docPath") or "", cfg=cfg, log=log_fn)
+                        return {**res, **comp}
+                    _save_cut_meta(c2, cut_id, {"agentStatus": "waiting_output"})
+                    log_fn("Agent 已回复，但未检测到新成片更新（可在页面手动核对或点「立即检测入库」）。")
+                    return res
+                finally:
+                    c2.close()
+
+            job = cutter.JOBS.start("agent_cut_rev", f"Agent 剪辑返工 · {rev_note[:18]}", run_cli_rev)
+            return {"ok": True, "transport": "cli", "job": job, "cutProject": _full_cut(cut_id)}
+
+        # 全新派发：秒级打包工程目录与提示词（不做本机语音预转写）
+        try:
+            ws = cutter.prepare_agent_cut_workspace(
+                conn,
+                cut_id=cut_id,
+                video_path=req.video_path,
+                title=req.title,
+                prompt_text=req.prompt_text,
+                include_coupling_footer=req.include_coupling_footer,
+                cfg=cfg,
+            )
+        except cutter.CutError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        dispatch_mode = (req.dispatch_mode or str(cfg.get("cutAgentDispatchMode") or "orca")).strip().lower()
+        if dispatch_mode not in ("orca", "cli"):
+            dispatch_mode = "orca"
+        if dispatch_mode == "orca" and not ai.find_orca_cli():
+            dispatch_mode = "cli"
+
+        now_ts = _time.time()
+        ep_dir = Path(ws["epDir"])
+        prompt_file = Path(ws["promptPath"])
+        out_video = Path(ws["outputVideo"])
+        doc_path = Path(ws["docPath"])
+        src_parent = Path(ws["sourceVideo"]).parent
+
+        if dispatch_mode == "orca":
+            orca_agent = (req.orca_agent or str(cfg.get("cutAgentOrcaAgent") or "antigravity")).strip() or "antigravity"
+            try:
+                launched = ai.launch_orca_agent_session(
+                    ws["fullPrompt"],
+                    cwd=ep_dir,
+                    agent=orca_agent,
+                    model=str(cfg.get("cutAgentModel") or ""),
+                    worktree=str(cfg.get("cutAgentOrcaWorktree") or ""),
+                    focus=bool(req.focus_orca),
+                    prompt_file=prompt_file,
+                )
+            except ai.AIError as exc:
+                raise HTTPException(502, str(exc)) from exc
+            _save_cut_meta(conn, cut_id, {
+                "mode": "agent",
+                "videoInfo": ws["videoInfo"],
+                "agentFolder": ws["epDir"],
+                "agentOutputTarget": ws["outputVideo"],
+                "agentDocTarget": ws["docPath"],
+                "agentPromptDraft": ws["userPrompt"],
+                "agentCouplingFooter": ws["couplingFooter"],
+                "agentTransport": "orca",
+                "agentBackend": launched["backend"],
+                "agentSessionId": launched.get("sessionId") or "",
+                "agentResumeCmd": launched.get("resumeCmd") or "",
+                "agentWorktree": launched.get("worktree") or "",
+                "agentStatus": "running",
+                "agentDispatchedAt": now_ts,
+                "agentDocPath": "",
+                "agentDocContent": "",
+                "agentSummary": "",
+                "outputPath": "",
+            })
+            db.log_event(conn, f"EP{ws['episode']}", launched["backend"], "已在 Orca 拉起全权剪辑会话", f"{ws['title'][:26]} · {launched.get('sessionId', '')[:20]}")
+            return {
+                "ok": True,
+                "transport": "orca",
+                "launched": launched,
+                "workspace": ws,
+                "cutProject": _full_cut(cut_id),
+            }
+
+        # 通道 B：后台直接调持久化 Agent CLI（保留 conversation_id / thread_id，后期在 Agent 里可见）
+        _save_cut_meta(conn, cut_id, {
+            "mode": "agent",
+            "videoInfo": ws["videoInfo"],
+            "agentFolder": ws["epDir"],
+            "agentOutputTarget": ws["outputVideo"],
+            "agentDocTarget": ws["docPath"],
+            "agentPromptDraft": ws["userPrompt"],
+            "agentCouplingFooter": ws["couplingFooter"],
+            "agentTransport": "cli",
+            "agentStatus": "running",
+            "agentDispatchedAt": now_ts,
+            "agentDocPath": "",
+            "agentDocContent": "",
+            "agentSummary": "",
+            "outputPath": "",
+        })
+
+        def run_cli_cut(log_fn) -> dict[str, Any]:
+            eff_b = str(cfg.get("cutAgentBackend") or "inherit")
+            log_fn(f"已准备标准工程目录：{ep_dir}")
+            log_fn(f"原片路径：{ws['sourceVideo']}（不做本机转写，全权交由剪辑 Agent 发挥）")
+            log_fn(f"正在拉起持久化 Agent CLI（{eff_b}）开始全权剪辑…")
+            res = ai.run_agent_cut_persistent(
+                ws["fullPrompt"],
+                cwd=ep_dir,
+                extra_dirs=[src_parent],
+                prompt_file=prompt_file,
+                cfg=cfg,
+                timeout=900,
+            )
+            sid = res.get("sessionId") or ""
+            rcmd = res.get("resumeCmd") or ""
+            log_fn(f"Agent 执行完成（{res['backend']}/{res['model']}）" + (f" · 会话 ID: {sid}" if sid else ""))
+            c2 = db.connect(db_file)
+            try:
+                _save_cut_meta(c2, cut_id, {
+                    "agentTransport": "cli",
+                    "agentBackend": f"{res['backend']}/{res['model']}",
+                    "agentSessionId": sid,
+                    "agentResumeCmd": rcmd,
+                    "agentReply": (res.get("text") or "")[:12000],
+                })
+                found = cutter.find_agent_cut_outputs(
+                    ep_dir,
+                    dispatched_at=now_ts,
+                    expected_video=out_video,
+                    expected_doc=doc_path,
+                    source_video=Path(ws["sourceVideo"]),
+                )
+                if found.get("videoPath"):
+                    log_fn(f"检测到新成片：{found['videoPath']}，正在校验 faststart 并自动入库发布工作台…")
+                    comp = cutter.complete_agent_cut(
+                        c2,
+                        cut_id=cut_id,
+                        output_video=found["videoPath"],
+                        doc_path=found.get("docPath") or "",
+                        cfg=cfg,
+                        log=log_fn,
+                    )
+                    return {**res, **comp}
+                _save_cut_meta(c2, cut_id, {"agentStatus": "waiting_output"})
+                log_fn(f"提示：Agent 已完成回复，暂未在 {out_video.parent} 检测到新成片 .mp4（可查看回执或在 Agent 会话中继续完成，落盘后自动入库）。")
+                return {**res, "folder": str(ep_dir)}
+            finally:
+                c2.close()
+
+        job = cutter.JOBS.start("agent_cut_cli", f"Agent 全权剪辑 · {ws['title'][:20]}", run_cli_cut)
+        db.log_event(conn, f"EP{ws['episode']}", "Agent CLI", "派发全权剪辑任务", ws["title"][:36])
+        return {
+            "ok": True,
+            "transport": "cli",
+            "job": job,
+            "workspace": ws,
+            "cutProject": _full_cut(cut_id),
+        }
+
+    @app.get("/api/cut/{cut_id}/agent-poll")
+    def api_cut_agent_poll(cut_id: int, force: bool = False) -> dict[str, Any]:
+        cut = _full_cut(cut_id)
+        folder = str(cut.get("agentFolder") or cut.get("publishFolder") or "").strip()
+        status = str(cut.get("agentStatus") or "idle")
+        if not folder:
+            return {"ok": True, "status": status, "ready": False, "writing": False, "cutProject": cut}
+        ep_dir = Path(folder).expanduser()
+        dispatched_at = 0.0 if force else float(cut.get("agentDispatchedAt") or 0.0)
+        found = cutter.find_agent_cut_outputs(
+            ep_dir,
+            dispatched_at=dispatched_at,
+            expected_video=ep_dir / "final" / "上传" / "视频（全平台）.mp4",
+            expected_doc=ep_dir / "analysis" / "剪辑手法文档.md",
+            source_video=Path(str(cut.get("sourceFile") or "")).expanduser() if cut.get("sourceFile") else None,
+        )
+        if found["ready"] and (status != "done" or force):
+            try:
+                comp = cutter.complete_agent_cut(
+                    conn,
+                    cut_id=cut_id,
+                    output_video=found["videoPath"],
+                    doc_path=found.get("docPath") or "",
+                    cfg=config.load_config(),
+                )
+                return {
+                    "ok": True,
+                    "status": "done",
+                    "ready": True,
+                    "writing": False,
+                    "completed": True,
+                    **comp,
+                    "cutProject": _full_cut(cut_id),
+                }
+            except cutter.CutError as exc:
+                return {"ok": False, "status": status, "ready": False, "error": str(exc), "cutProject": cut}
+        return {
+            "ok": True,
+            "status": status,
+            "ready": bool(found["ready"]),
+            "writing": bool(found["writing"]),
+            "videoPath": found.get("videoPath") or "",
+            "docPath": found.get("docPath") or "",
+            "cutProject": cut,
+        }
+
+    @app.post("/api/cut/{cut_id}/agent-complete")
+    def api_cut_agent_complete(cut_id: int, req: CutAgentCompleteReq | None = None) -> dict[str, Any]:
+        r = req or CutAgentCompleteReq()
+        cfg = config.load_config()
+        try:
+            comp = cutter.complete_agent_cut(
+                conn,
+                cut_id=cut_id,
+                output_video=r.output_video,
+                doc_path=r.doc_path,
+                final_transcript=r.final_transcript,
+                summary=r.summary,
+                cover_frame_timestamps=r.cover_frame_timestamps,
+                cfg=cfg,
+            )
+        except cutter.CutError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            **comp,
+            "cutProject": _full_cut(cut_id),
+            "episodes": publisher.list_episodes(conn),
+            "lifecycle": _build_lifecycle(cfg),
+        }
 
     @app.post("/api/cut/{cut_id}/export-worktable")
     def export_worktable(cut_id: int) -> dict[str, Any]:

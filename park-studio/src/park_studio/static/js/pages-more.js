@@ -231,7 +231,52 @@
           </div>
           <div><label class="sub" style="display:block;margin-bottom:4px">剪辑 Agent 模型（留空则沿用所选引擎默认）</label><input type="text" id="cutModelIn" class="mono" value="${PS.esc(s.cutAgentModel || '')}" placeholder="如 claude-sonnet-4-5 / neon / 留空"></div>
           <div><label class="sub" style="display:block;margin-bottom:4px">自定义剪辑 CLI / Skill 命令（选「自定义命令」时生效）</label><input type="text" id="cutCmdIn" class="mono" value="${PS.esc(s.cutAgentCmd || '')}" placeholder="如 park-video-v2 --spec {worktable}"></div>
-          <div><label class="sub" style="display:block;margin-bottom:4px">本地语音转写引擎（原片转带时间戳逐字稿）</label>
+          <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <b style="font-size:13.5px">🎬 视频剪辑提示词模板（Agent 全权剪辑默认自动填充，你只负责审核）</b>
+              <span class="grow"></span>
+              <button type="button" class="btn ghost s" id="resetCutPromptTplBtn">恢复默认模板</button>
+            </div>
+            <div class="sub" style="font-size:12px;line-height:1.5">
+              支持变量（点击快速插入）：
+              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{video_path}}">{{video_path}} 原片路径</button>
+              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{title}}">{{title}} 标题</button>
+              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{script_path}}">{{script_path}} 定稿路径</button>
+              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{output_path}}">{{output_path}} 成片路径</button>
+              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{doc_path}}">{{doc_path}} 剪辑文档路径</button>
+            </div>
+            <textarea id="cutPromptTplIn" rows="6" style="font-size:13px;line-height:1.6" placeholder="配置你的视频剪辑提示词模板，用 {{video_path}} 代表当前选中的视频文件路径">${PS.esc(s.cutAgentPromptTemplate || '')}</textarea>
+            <div class="sys-2col">
+              <div>
+                <label class="sub" style="display:block;margin-bottom:4px">默认派发通道（让任务后期在 Agent 里可见）</label>
+                <select id="cutDispatchModeIn">
+                  <option value="orca" ${(s.cutAgentDispatchMode || 'orca') === 'orca' ? 'selected' : ''}>Orca 新对话（推荐 · 可实时查看与随时插话）</option>
+                  <option value="cli" ${s.cutAgentDispatchMode === 'cli' ? 'selected' : ''}>本机持久化 Agent CLI（agy / codex · 保留会话 ID）</option>
+                </select>
+              </div>
+              <div>
+                <label class="sub" style="display:block;margin-bottom:4px">Orca 默认启动的 Agent</label>
+                <select id="cutOrcaAgentIn">
+                  <option value="antigravity" ${(s.cutAgentOrcaAgent || 'antigravity') === 'antigravity' ? 'selected' : ''}>Antigravity（默认）</option>
+                  <option value="codex" ${s.cutAgentOrcaAgent === 'codex' ? 'selected' : ''}>Codex</option>
+                  <option value="dsh" ${s.cutAgentOrcaAgent === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
+                </select>
+              </div>
+            </div>
+            ${Array.isArray(s.cutAgentPromptPresets) && s.cutAgentPromptPresets.length ? `
+              <div class="stack tight" style="padding:10px 12px;border-radius:9px;background:var(--sunk)">
+                <div class="row"><b style="font-size:12.5px">已保存的复现风格模板（${s.cutAgentPromptPresets.length} 套）</b><span class="sub" style="font-size:11.5px">可在剪辑页一键切换</span></div>
+                ${s.cutAgentPromptPresets.map((pr, idx) => `
+                  <div class="row" style="gap:8px;padding-top:6px;border-top:1px solid var(--line-soft)">
+                    <div class="min0 grow"><b style="font-size:12.5px">${PS.esc(pr.name || `模板 ${idx + 1}`)}</b><div class="sub clip1" style="font-size:11.5px">${PS.esc((pr.prompt || '').slice(0, 90))}</div></div>
+                    <button type="button" class="btn s" data-apply-preset="${idx}">载入编辑</button>
+                    <button type="button" class="btn ghost s" data-del-preset="${idx}">删除</button>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+          <div><label class="sub" style="display:block;margin-bottom:4px">本地语音转写引擎（仅「一键粗剪」模式使用；Agent 全权剪辑不做本机转写）</label>
             <select id="trEng"><option value="mlx-whisper" ${s.transcribeEngine === 'mlx-whisper' ? 'selected' : ''}>mlx-whisper（Apple Silicon 极速本机）</option><option value="faster-whisper" ${s.transcribeEngine === 'faster-whisper' ? 'selected' : ''}>faster-whisper（macOS / Windows 通用）</option></select>
           </div>
           <label class="row" style="gap:8px;padding:9px 11px;border-radius:9px;background:var(--sunk);cursor:pointer;font-size:12.5px">
@@ -555,6 +600,39 @@
       }
     }));
 
+    const DEFAULT_CUT_TPL = '{{video_path}}    这是我的视频地址  我想让你帮我剪一下这个视频  体现出你的审美  这个视频全权交给你做剪辑   不要调用任何skill   完全用你自己的能力   你的审美  你的想法   音效  音乐啊  也由你来制作   剪辑完毕后  请你出一份详细的剪辑文档  把你这次的剪辑手法，整体风格，素材贴片，花字摆放的位置，还有动画是怎么添加的、音乐是怎么选择的，帮我整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个风格出来';
+    main.querySelectorAll('[data-insert-var]').forEach(btn => btn.onclick = () => {
+      const ta = main.querySelector('#cutPromptTplIn');
+      if (!ta) return;
+      const v = btn.dataset.insertVar || '';
+      const st = ta.selectionStart ?? ta.value.length;
+      const ed = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, st) + v + ta.value.slice(ed);
+      ta.focus();
+      ta.selectionStart = ta.selectionEnd = st + v.length;
+    });
+    main.querySelector('#resetCutPromptTplBtn')?.addEventListener('click', () => {
+      const ta = main.querySelector('#cutPromptTplIn');
+      if (ta) ta.value = DEFAULT_CUT_TPL;
+      PS.toast('已恢复默认视频剪辑提示词模板（记得点下方保存）', 'good');
+    });
+    main.querySelectorAll('[data-apply-preset]').forEach(btn => btn.onclick = () => {
+      const pr = (s.cutAgentPromptPresets || [])[+btn.dataset.applyPreset];
+      const ta = main.querySelector('#cutPromptTplIn');
+      if (pr && ta) {
+        ta.value = pr.prompt || '';
+        PS.toast(`已载入模板「${pr.name}」（点下方保存设为默认）`, 'good');
+      }
+    });
+    main.querySelectorAll('[data-del-preset]').forEach(btn => btn.onclick = async () => {
+      const idx = +btn.dataset.delPreset;
+      s.cutAgentPromptPresets = (s.cutAgentPromptPresets || []).filter((_, i) => i !== idx);
+      await PS.api('PUT', '/api/settings', { cutAgentPromptPresets: s.cutAgentPromptPresets }).catch(() => {});
+      PS.save();
+      PS.toast('已删除该模板', 'good');
+      PS.pages.settings();
+    });
+
     main.querySelector('#saveAiCfg').onclick = async () => {
       s.aiModel = main.querySelector('#aiModelIn').value.trim();
       if (main.querySelector('#apiBaseUrlIn')) s.apiBaseUrl = main.querySelector('#apiBaseUrlIn').value.trim();
@@ -564,6 +642,9 @@
       s.cutAgentModel = main.querySelector('#cutModelIn').value.trim();
       s.cutAgentCmd = main.querySelector('#cutCmdIn').value.trim();
       s.cutAgentAllowExec = !!main.querySelector('#cutAllowExecIn')?.checked;
+      s.cutAgentPromptTemplate = (main.querySelector('#cutPromptTplIn')?.value || '').trim() || DEFAULT_CUT_TPL;
+      s.cutAgentDispatchMode = main.querySelector('#cutDispatchModeIn')?.value || 'orca';
+      s.cutAgentOrcaAgent = main.querySelector('#cutOrcaAgentIn')?.value || 'antigravity';
       s.obsidianPath = main.querySelector('#obPath').value.trim();
       s.projectRoot = main.querySelector('#projRootIn').value.trim();
       s.transcribeEngine = main.querySelector('#trEng').value;
@@ -579,6 +660,9 @@
           cutAgentModel: s.cutAgentModel,
           cutAgentCmd: s.cutAgentCmd,
           cutAgentAllowExec: s.cutAgentAllowExec,
+          cutAgentPromptTemplate: s.cutAgentPromptTemplate,
+          cutAgentDispatchMode: s.cutAgentDispatchMode,
+          cutAgentOrcaAgent: s.cutAgentOrcaAgent,
           obsidianPath: s.obsidianPath,
           projectRoot: s.projectRoot,
           transcribeEngine: s.transcribeEngine,

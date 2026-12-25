@@ -520,15 +520,13 @@
         <header class="top-dock" id="chromeTop">
           <div class="top-dock-row">
             <div class="top-left">
-              <a class="lg-brand lg-island" href="#dashboard" title="Park Studio · Open-Source Creator OS">
+              <a class="lg-brand lg-island" href="#dashboard" title="Melody Studio · Creator OS">
                 <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
                   <rect x="2" y="2" width="28" height="28" rx="8" fill="var(--cta-bg)"/>
-                  <rect x="8.5" y="8.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)"/>
-                  <rect x="17.5" y="8.5" width="6" height="6" rx="1.8" fill="var(--accent)"/>
-                  <rect x="8.5" y="17.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)" fill-opacity=".42"/>
-                  <rect x="17.5" y="17.5" width="6" height="6" rx="1.8" fill="var(--cta-ink)" fill-opacity=".82"/>
+                  <path d="M8.5 22V11.5L16 18.2L23.5 11.5V22" fill="none" stroke="var(--cta-ink)" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+                  <circle cx="16" cy="11.2" r="2.2" fill="var(--accent)"/>
                 </svg>
-                <b>Park Studio</b>
+                <b>Melody Studio</b>
               </a>
             </div>
 
@@ -1047,7 +1045,7 @@
     };
 
     PS.modal({
-      title: 'Park Studio · Standalone 全闭环引导设置',
+      title: 'Melody Studio · Standalone 全闭环引导设置',
       wide: true,
       body: `<div class="stack" id="obBodyHost">${stepBody()}</div>`,
       foot: `<button class="btn" id="obSkip">稍后再说</button><span class="grow"></span><button class="btn" id="obPrev" style="display:none">上一步</button><button class="btn primary" id="obNext">下一步：分配 Agent ›</button>`,

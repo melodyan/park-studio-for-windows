@@ -66,7 +66,7 @@
       <div class="ph">
         <div>
           <h1>系统</h1>
-          <p>Park Studio 本机运行状态、${PS.PLAT_ORDER.length} 平台专用浏览器体检（已启用 ${active.length} 家）、本地 Agent / 可选 API 与通知集成。</p>
+          <p>Melody Studio 本机运行状态、${PS.PLAT_ORDER.length} 平台专用浏览器体检（已启用 ${active.length} 家）、本地 Agent / 可选 API 与通知集成。</p>
         </div>
         <div class="acts">
           <button class="btn" id="btnOnboardingTop">${PS.icon('spark', 'sm')}选平台引导</button>
@@ -295,7 +295,7 @@
             <span class="pill good">● 10 个 MCP Tools · SSE 实时联动</span>
           </div>
           <p class="sub m0" style="font-size:12.5px;line-height:1.6">
-            接入后，你可以直接在 <b>Antigravity / Claude Code / Codex</b> 里用自然语言驱动 Park Studio：读 KPI 与当前进度、接管录好的原片（转写 / A-B roll / 前 3 秒 Hook / 6 动机标题）、按轻/中/重动效出片做封面、自动填表，本桌面窗口会通过 SSE 实时同步弹出预览。
+            接入后，你可以直接在 <b>Antigravity / Claude Code / Codex</b> 里用自然语言驱动 Melody Studio：读 KPI 与当前进度、接管录好的原片（转写 / A-B roll / 前 3 秒 Hook / 6 动机标题）、按轻/中/重动效出片做封面、自动填表，本桌面窗口会通过 SSE 实时同步弹出预览。
           </p>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="btn primary s" data-mcp-install="antigravity">一键接入 Antigravity</button>
@@ -495,7 +495,7 @@
       try {
         const res = await PS.api('GET', '/api/mcp/config');
         await navigator.clipboard?.writeText(res.jsonSnippet || '');
-        PS.toast(`已复制 Park Studio MCP 配置（含 ${res.toolsCount} 个工具）✓`, 'good');
+        PS.toast(`已复制 Melody Studio MCP 配置（含 ${res.toolsCount} 个工具）✓`, 'good');
       } catch (err) {
         PS.toast(err.message || '复制失败', 'warn');
       }
@@ -742,7 +742,7 @@
     const main = PS.shell('releases', [['系统', '#settings'], ['上新 · 版本动态', '#releases']], `
       <div class="ph">
         <div>
-          <h1>上新 · Park Studio 开源迭代日志</h1>
+          <h1>上新 · Melody Studio 迭代日志</h1>
           <p>开源后不再保留 SaaS 用户/订单监控，而是把持续打磨的更新直接同步给每一位本地装机用户。</p>
         </div>
         <div class="acts">

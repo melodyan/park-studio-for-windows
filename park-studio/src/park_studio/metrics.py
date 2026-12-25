@@ -1745,7 +1745,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     ) or "  （点击右上角「立即采流量」拉取真实作品数据）"
     action_lines = "\n".join(f"  - [{a['priority']}] {a['title']}" for a in next_actions)
     weekly_report = (
-        f"🗓 Park Studio 真实数据周报｜{now_str}\n"
+        f"🗓 Melody Studio 真实数据周报｜{now_str}\n"
         f"一句话结论：{headline}\n\n"
         f"【核心盘面】\n"
         f"- 全网粉丝：{fan_line}（合计 {tot_fans:,}，7日 {'+' if tot_d7 >= 0 else ''}{tot_d7:,}）\n"

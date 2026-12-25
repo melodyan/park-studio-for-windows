@@ -636,7 +636,7 @@
       </div>`).join('')}</div>`;
     }
 
-    const main = PS.shell('source', [['选题工作台', '#source'], ['Park 信源', '#source']], `
+    const main = PS.shell('source', [['选题工作台', '#source'], ['Melody 信源', '#source']], `
       <div class="ph">
         <div>
           <h1>找 · 日报与对标</h1>

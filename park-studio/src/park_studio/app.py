@@ -475,7 +475,7 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
             if watcher is not None:
                 watcher.stop()
 
-    app = FastAPI(title="Park Studio", version=__version__, lifespan=_lifespan)
+    app = FastAPI(title="Melody Studio", version=__version__, lifespan=_lifespan)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

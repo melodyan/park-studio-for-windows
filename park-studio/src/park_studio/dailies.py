@@ -348,6 +348,12 @@ def _ensure_douyin_saved_table(conn: sqlite3.Connection) -> None:
             transcript TEXT NOT NULL DEFAULT '',
             comments_json TEXT NOT NULL DEFAULT '[]',
             extracted_at TEXT NOT NULL DEFAULT '',
+            hidden INTEGER NOT NULL DEFAULT 0,
+            hidden_at TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'inbox',
+            topic_id INTEGER NOT NULL DEFAULT 0,
+            status_updated_at TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
             UNIQUE(aweme_id, source_type)
         )"""
     )
@@ -357,9 +363,233 @@ def _ensure_douyin_saved_table(conn: sqlite3.Connection) -> None:
         ("transcript", "TEXT NOT NULL DEFAULT ''"),
         ("comments_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("extracted_at", "TEXT NOT NULL DEFAULT ''"),
+        ("hidden", "INTEGER NOT NULL DEFAULT 0"),
+        ("hidden_at", "TEXT NOT NULL DEFAULT ''"),
+        ("status", "TEXT NOT NULL DEFAULT 'inbox'"),
+        ("topic_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("status_updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE douyin_saved_items ADD COLUMN {col} {ddl}")
+
+
+def _normalize_tags(tags: list[Any] | tuple[Any, ...]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags or []:
+        t = re.sub(r"\s+", " ", str(raw or "")).strip()[:24]
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _parse_tags_json(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        if isinstance(parsed, list):
+            return _normalize_tags(parsed)
+    except Exception:
+        pass
+    return []
+
+
+def set_douyin_saved_status(
+    conn: sqlite3.Connection,
+    aweme_id: str,
+    source_type: str = "like",
+    *,
+    status: str = "inbox",
+    topic_id: int = 0,
+) -> dict[str, Any]:
+    """更新单条抖音喜欢/收藏的收件箱流转状态（inbox=待看, topic=已入选题）。"""
+    _ensure_douyin_saved_table(conn)
+    st = str(status or "").strip()
+    if st not in ("inbox", "topic"):
+        return {"ok": False, "error": "无效状态"}
+    stype = "favorite" if source_type == "favorite" else "like"
+    row = conn.execute(
+        "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? AND source_type=?",
+        (aweme_id, stype),
+    ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? LIMIT 1",
+            (aweme_id,),
+        ).fetchone()
+    if not row:
+        return {"ok": False, "error": "本地未找到该抖音收藏/喜欢记录"}
+    stype = str(row["source_type"] or stype)
+    final_topic_id = int(topic_id or 0) if st == "topic" else 0
+    now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M")
+    conn.execute(
+        """UPDATE douyin_saved_items
+           SET status=?, topic_id=?, status_updated_at=?
+           WHERE aweme_id=? AND source_type=?""",
+        (st, final_topic_id, now_str, aweme_id, stype),
+    )
+    conn.commit()
+    return {
+        "ok": True,
+        "awemeId": aweme_id,
+        "sourceType": stype,
+        "status": st,
+        "topicId": final_topic_id,
+        "statusUpdatedAt": now_str,
+    }
+
+
+def set_douyin_saved_tags(
+    conn: sqlite3.Connection,
+    aweme_id: str,
+    source_type: str = "like",
+    *,
+    tags: list[Any],
+) -> dict[str, Any]:
+    """更新单条抖音喜欢/收藏的自定义主题标签。"""
+    _ensure_douyin_saved_table(conn)
+    clean_tags = _normalize_tags(tags)
+    stype = "favorite" if source_type == "favorite" else "like"
+    row = conn.execute(
+        "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? AND source_type=?",
+        (aweme_id, stype),
+    ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? LIMIT 1",
+            (aweme_id,),
+        ).fetchone()
+    if not row:
+        return {"ok": False, "error": "本地未找到该抖音收藏/喜欢记录"}
+    stype = str(row["source_type"] or stype)
+    conn.execute(
+        "UPDATE douyin_saved_items SET tags_json=? WHERE aweme_id=? AND source_type=?",
+        (json.dumps(clean_tags, ensure_ascii=False), aweme_id, stype),
+    )
+    conn.commit()
+    return {
+        "ok": True,
+        "awemeId": aweme_id,
+        "sourceType": stype,
+        "tags": clean_tags,
+    }
+
+
+def _upsert_douyin_saved_rows(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    now_str: str,
+    today_iso: str,
+) -> dict[str, int]:
+    """将抖音喜欢/收藏列表写入 SQLite；已本地移除（hidden != 0）的条目自动跳过，不被重新拉回。"""
+    _ensure_douyin_saved_table(conn)
+    existing_rows = conn.execute(
+        "SELECT aweme_id, source_type, hidden FROM douyin_saved_items"
+    ).fetchall()
+    existing_keys = {(str(r["aweme_id"]), str(r["source_type"])) for r in existing_rows}
+    hidden_keys = {
+        (str(r["aweme_id"]), str(r["source_type"]))
+        for r in existing_rows
+        if int(r["hidden"] or 0) != 0
+    }
+    new_count = 0
+    skipped_hidden = 0
+    for item in rows:
+        aid = str(item.get("aweme_id") or "").strip()
+        stype = "favorite" if item.get("source_type") == "favorite" else "like"
+        if not aid:
+            continue
+        if (aid, stype) in hidden_keys:
+            skipped_hidden += 1
+            continue
+        if (aid, stype) not in existing_keys:
+            new_count += 1
+            existing_keys.add((aid, stype))
+        desc = str(item.get("desc") or "").strip()
+        title = _douyin_title_from_desc(desc, aid)
+        ct = int(item.get("create_time") or 0)
+        day_iso = datetime.fromtimestamp(ct, CN).strftime("%Y-%m-%d") if ct > 0 else today_iso
+        url = f"https://www.douyin.com/video/{aid}"
+        conn.execute(
+            """INSERT INTO douyin_saved_items(
+                 aweme_id, source_type, title, desc, author, author_sec_uid, url, cover_url,
+                 duration_ms, digg_count, comment_count, collect_count, share_count,
+                 create_time, day, synced_at, play_url
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(aweme_id, source_type) DO UPDATE SET
+                 title=excluded.title, desc=excluded.desc, author=excluded.author,
+                 author_sec_uid=excluded.author_sec_uid, cover_url=excluded.cover_url,
+                 duration_ms=excluded.duration_ms, digg_count=excluded.digg_count,
+                 comment_count=excluded.comment_count, collect_count=excluded.collect_count,
+                 share_count=excluded.share_count, create_time=excluded.create_time,
+                 day=excluded.day, synced_at=excluded.synced_at,
+                 play_url=CASE WHEN excluded.play_url != '' THEN excluded.play_url ELSE play_url END""",
+            (
+                aid,
+                stype,
+                title,
+                desc,
+                str(item.get("author") or ""),
+                str(item.get("author_sec_uid") or ""),
+                url,
+                str(item.get("cover_url") or ""),
+                int(item.get("duration_ms") or 0),
+                int(item.get("digg_count") or 0),
+                int(item.get("comment_count") or 0),
+                int(item.get("collect_count") or 0),
+                int(item.get("share_count") or 0),
+                ct,
+                day_iso,
+                now_str,
+                str(item.get("play_url") or ""),
+            ),
+        )
+    return {"newCount": new_count, "skippedHidden": skipped_hidden}
+
+
+def set_douyin_saved_hidden(
+    conn: sqlite3.Connection,
+    aweme_id: str,
+    source_type: str = "like",
+    *,
+    hidden: bool = True,
+) -> dict[str, Any]:
+    """本地软删除或恢复单条抖音喜欢/收藏记录（不动抖音端状态，同步时自动跳过已移除项）。"""
+    _ensure_douyin_saved_table(conn)
+    stype = "favorite" if source_type == "favorite" else "like"
+    row = conn.execute(
+        "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? AND source_type=?",
+        (aweme_id, stype),
+    ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT aweme_id, source_type FROM douyin_saved_items WHERE aweme_id=? LIMIT 1",
+            (aweme_id,),
+        ).fetchone()
+    if not row:
+        return {"ok": False, "error": "本地未找到该抖音收藏/喜欢记录"}
+    stype = str(row["source_type"] or stype)
+    hidden_val = 1 if hidden else 0
+    hidden_at = datetime.now(CN).strftime("%Y-%m-%d %H:%M") if hidden else ""
+    conn.execute(
+        "UPDATE douyin_saved_items SET hidden=?, hidden_at=? WHERE aweme_id=? AND source_type=?",
+        (hidden_val, hidden_at, aweme_id, stype),
+    )
+    conn.commit()
+    return {
+        "ok": True,
+        "awemeId": aweme_id,
+        "sourceType": stype,
+        "hidden": bool(hidden),
+        "hiddenAt": hidden_at,
+    }
 
 
 async def sync_douyin_saved_cdp(
@@ -560,58 +790,9 @@ async def sync_douyin_saved_cdp(
     now_str = now_dt.strftime("%Y-%m-%d %H:%M")
     today_iso = now_dt.strftime("%Y-%m-%d")
     all_rows = likes_list + fav_list
-
-    existing_keys = {
-        (r["aweme_id"], r["source_type"])
-        for r in conn.execute("SELECT aweme_id, source_type FROM douyin_saved_items").fetchall()
-    }
-    new_count = 0
-    for item in all_rows:
-        aid = str(item.get("aweme_id") or "").strip()
-        stype = "favorite" if item.get("source_type") == "favorite" else "like"
-        if not aid:
-            continue
-        if (aid, stype) not in existing_keys:
-            new_count += 1
-        desc = str(item.get("desc") or "").strip()
-        title = _douyin_title_from_desc(desc, aid)
-        ct = int(item.get("create_time") or 0)
-        day_iso = datetime.fromtimestamp(ct, CN).strftime("%Y-%m-%d") if ct > 0 else today_iso
-        url = f"https://www.douyin.com/video/{aid}"
-        conn.execute(
-            """INSERT INTO douyin_saved_items(
-                 aweme_id, source_type, title, desc, author, author_sec_uid, url, cover_url,
-                 duration_ms, digg_count, comment_count, collect_count, share_count,
-                 create_time, day, synced_at, play_url
-               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(aweme_id, source_type) DO UPDATE SET
-                 title=excluded.title, desc=excluded.desc, author=excluded.author,
-                 author_sec_uid=excluded.author_sec_uid, cover_url=excluded.cover_url,
-                 duration_ms=excluded.duration_ms, digg_count=excluded.digg_count,
-                 comment_count=excluded.comment_count, collect_count=excluded.collect_count,
-                 share_count=excluded.share_count, create_time=excluded.create_time,
-                 day=excluded.day, synced_at=excluded.synced_at,
-                 play_url=CASE WHEN excluded.play_url != '' THEN excluded.play_url ELSE play_url END""",
-            (
-                aid,
-                stype,
-                title,
-                desc,
-                str(item.get("author") or ""),
-                str(item.get("author_sec_uid") or ""),
-                url,
-                str(item.get("cover_url") or ""),
-                int(item.get("duration_ms") or 0),
-                int(item.get("digg_count") or 0),
-                int(item.get("comment_count") or 0),
-                int(item.get("collect_count") or 0),
-                int(item.get("share_count") or 0),
-                ct,
-                day_iso,
-                now_str,
-                str(item.get("play_url") or ""),
-            ),
-        )
+    upsert_res = _upsert_douyin_saved_rows(
+        conn, all_rows, now_str=now_str, today_iso=today_iso
+    )
 
     meta = {
         "nickname": nickname,
@@ -624,13 +805,16 @@ async def sync_douyin_saved_cdp(
         (json.dumps(meta, ensure_ascii=False),),
     )
     conn.commit()
-    total_db = conn.execute("SELECT COUNT(*) FROM douyin_saved_items").fetchone()[0]
+    total_db = conn.execute(
+        "SELECT COUNT(*) FROM douyin_saved_items WHERE hidden = 0"
+    ).fetchone()[0]
     return {
         "ok": True,
         "nickname": nickname,
         "likesCount": len(likes_list),
         "favoritesCount": len(fav_list),
-        "newCount": new_count,
+        "newCount": upsert_res["newCount"],
+        "skippedHidden": upsert_res["skippedHidden"],
         "total": int(total_db),
         "lastSyncedAt": now_str,
     }
@@ -717,6 +901,14 @@ def _format_douyin_saved_row(r: sqlite3.Row) -> dict[str, Any]:
     except Exception:
         comments = []
     extracted_at = str(r["extracted_at"] or "").strip()
+    keys = r.keys()
+    is_hidden = bool(int(r["hidden"] or 0)) if "hidden" in keys else False
+    hidden_at = str(r["hidden_at"] or "").strip() if "hidden_at" in keys else ""
+    raw_status = str(r["status"] or "inbox").strip() if "status" in keys else "inbox"
+    item_status = raw_status if raw_status in ("inbox", "topic") else "inbox"
+    topic_id = int(r["topic_id"] or 0) if "topic_id" in keys else 0
+    status_updated_at = str(r["status_updated_at"] or "").strip() if "status_updated_at" in keys else ""
+    tags = _parse_tags_json(r["tags_json"]) if "tags_json" in keys else []
 
     body_parts = [
         f"**来源**：{tag}（作者：{r['author'] or '未知'}）",
@@ -751,12 +943,23 @@ def _format_douyin_saved_row(r: sqlite3.Row) -> dict[str, Any]:
         "coverUrl": str(r["cover_url"] or ""),
         "stats": stats,
         "statLine": stat_line,
+        "diggCount": int(r["digg_count"] or 0),
+        "commentCount": int(r["comment_count"] or 0),
+        "collectCount": int(r["collect_count"] or 0),
+        "shareCount": int(r["share_count"] or 0),
+        "syncedAt": str(r["synced_at"] or ""),
         "desc": desc_full,
         "transcript": transcript,
         "hasTranscript": bool(transcript),
         "comments": comments,
         "commentsCount": len(comments),
         "extractedAt": extracted_at,
+        "hidden": is_hidden,
+        "hiddenAt": hidden_at,
+        "status": item_status,
+        "topicId": topic_id,
+        "statusUpdatedAt": status_updated_at,
+        "tags": tags,
         "day": str(r["day"] or ""),
         "date": pub_str,
         "sortTs": ct or 0,
@@ -1047,36 +1250,114 @@ def get_saved_daily(
     conn: sqlite3.Connection | None = None,
     cfg: dict[str, Any] | None = None,
     source: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+    author: str | None = None,
+    tag: str | None = None,
+    period: str | None = None,
+    sort: str | None = None,
+    offset: int = 0,
+    limit: int = 30,
 ) -> dict[str, Any]:
-    """个人收藏与剪藏聚合（合并本地 Obsidian 收藏/剪藏 + 抖音「喜欢」与「收藏」列表）。"""
+    """个人收藏与剪藏聚合（两阶段查询无 200 条上限；支持收件箱流转、搜索、筛选、排序、自定义标签与分页）。"""
     cfg = cfg or config.load_config()
     root = Path(str(cfg.get("obsidianPath") or "")).expanduser()
     folders = cfg.get("obsidianFolders") or {}
 
-    card_urls: set[str] = set()
-    all_items: list[dict[str, Any]] = []
-    counts = {"all": 0, "douyin_like": 0, "douyin_favorite": 0, "local": 0}
+    q_clean = str(q or "").strip()
+    q_low = q_clean.lower()
+    author_clean = str(author or "").strip()
+    tag_clean = str(tag or "").strip()
+    src_param = str(source or "all").strip() or "all"
+    status_param = str(status or "").strip()
+    eff_period = str(period or day or "all").strip() or "all"
+    eff_sort = str(sort or "").strip() or "latest"
+    if eff_sort not in ("latest", "synced", "likes", "comments", "transcribed"):
+        eff_sort = "latest"
 
-    # 1. 读取已同步的抖音「喜欢」与「收藏」
+    if src_param == "hidden" or status_param == "hidden":
+        eff_status = "hidden"
+    elif status_param in ("inbox", "topic", "all"):
+        eff_status = status_param
+    else:
+        eff_status = "all"
+
+    counts = {
+        "all": 0,
+        "inbox": 0,
+        "topic": 0,
+        "hidden": 0,
+        "douyin_like": 0,
+        "douyin_favorite": 0,
+        "local": 0,
+    }
+    all_recs: list[dict[str, Any]] = []
+    matched_dy_ids: set[int] | None = None
+
+    # 1. 轻量投影扫描全部抖音喜欢/收藏（不加载 transcript / comments_json 大字段）
     if conn is not None:
         _ensure_douyin_saved_table(conn)
-        rows = conn.execute(
-            """SELECT * FROM douyin_saved_items
-               ORDER BY create_time DESC, id DESC LIMIT 200"""
+        if q_clean:
+            like_pat = f"%{q_low}%"
+            matched_dy_ids = {
+                int(r[0])
+                for r in conn.execute(
+                    """SELECT id FROM douyin_saved_items
+                       WHERE LOWER(title) LIKE ? OR LOWER(desc) LIKE ? OR LOWER(author) LIKE ?
+                          OR LOWER(transcript) LIKE ? OR LOWER(tags_json) LIKE ?""",
+                    (like_pat, like_pat, like_pat, like_pat, like_pat),
+                ).fetchall()
+            }
+        meta_rows = conn.execute(
+            """SELECT id, aweme_id, source_type, author, day, create_time, synced_at,
+                      digg_count, comment_count, hidden, hidden_at,
+                      status, topic_id, status_updated_at, tags_json,
+                      CASE WHEN transcript != '' THEN 1 ELSE 0 END AS has_transcript
+               FROM douyin_saved_items"""
         ).fetchall()
-        for r in rows:
-            item = _format_douyin_saved_row(r)
-            counts[item["source"]] += 1
-            all_items.append(item)
+        for r in meta_rows:
+            stype = str(r["source_type"] or "like")
+            src_key = "douyin_favorite" if stype == "favorite" else "douyin_like"
+            is_hidden = int(r["hidden"] or 0) != 0
+            raw_st = str(r["status"] or "inbox").strip()
+            item_st = raw_st if raw_st in ("inbox", "topic") else "inbox"
+            tags = _parse_tags_json(r["tags_json"])
+            if is_hidden:
+                counts["hidden"] += 1
+            else:
+                counts["all"] += 1
+                counts[src_key] += 1
+                counts[item_st] += 1
+            all_recs.append({
+                "kind_src": "douyin",
+                "db_id": int(r["id"]),
+                "source": src_key,
+                "author": str(r["author"] or ""),
+                "day": str(r["day"] or ""),
+                "sortTs": int(r["create_time"] or 0),
+                "syncedAt": str(r["synced_at"] or ""),
+                "diggCount": int(r["digg_count"] or 0),
+                "commentCount": int(r["comment_count"] or 0),
+                "hasTranscript": bool(int(r["has_transcript"] or 0)),
+                "hidden": is_hidden,
+                "hiddenAt": str(r["hidden_at"] or ""),
+                "status": item_st,
+                "tags": tags,
+                "item": None,
+            })
 
-    # 2. 扫描本地 Obsidian 002_个人收藏 与 002_clippings（最多近 100 篇）
-    for key, tag in (("saved", "收藏"), ("clippings", "剪下")):
+    # 2. 扫描本地 Obsidian 002_个人收藏 与 002_clippings（最多近 300 篇）
+    card_urls: set[str] = set()
+    for key, tag_label in (("saved", "收藏"), ("clippings", "剪下")):
         sub = root / folders.get(key, "002_个人收藏" if key == "saved" else "002_clippings")
         if not sub.is_dir():
             continue
-        files = [p for p in sub.glob("*.md") if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md"]
+        files = [
+            p for p in sub.glob("*.md")
+            if p.is_file() and not p.name.startswith(".") and p.name.lower() != "readme.md"
+        ]
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in files[:100]:
+        for p in files[:300]:
             try:
                 raw = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -1090,43 +1371,210 @@ def get_saved_daily(
             d_iso = _saved_item_day(p, meta)
             rel = str(p.relative_to(root))
             mtime = int(p.stat().st_mtime)
-            counts["local"] += 1
-            all_items.append({
+            date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+            local_item = {
                 "id": rel,
                 "kind": "article" if key == "saved" else "clipping",
                 "source": "local",
-                "tag": tag,
+                "tag": tag_label,
                 "title": vault._title_of(p, body, meta),
                 "author": meta.get("author") or "",
                 "site": vault.site_of(url) if url else "",
                 "url": url,
                 "day": d_iso,
-                "date": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
+                "date": date_str,
                 "sortTs": mtime,
+                "syncedAt": date_str,
+                "diggCount": 0,
+                "commentCount": 0,
+                "hasTranscript": False,
+                "hidden": False,
+                "hiddenAt": "",
+                "status": "inbox",
+                "topicId": 0,
+                "statusUpdatedAt": "",
+                "tags": [],
                 "excerpt": vault._excerpt_of(body),
                 "body": body[:20000],
+            }
+            counts["all"] += 1
+            counts["local"] += 1
+            counts["inbox"] += 1
+            all_recs.append({
+                "kind_src": "local",
+                "db_id": 0,
+                "source": "local",
+                "author": local_item["author"],
+                "day": d_iso,
+                "sortTs": mtime,
+                "syncedAt": date_str,
+                "diggCount": 0,
+                "commentCount": 0,
+                "hasTranscript": False,
+                "hidden": False,
+                "hiddenAt": "",
+                "status": "inbox",
+                "tags": [],
+                "item": local_item,
             })
 
-    counts["all"] = len(all_items)
-    all_items.sort(key=lambda x: (x.get("day") or "", x.get("sortTs") or 0), reverse=True)
-    days = sorted({x["day"] for x in all_items if x.get("day")}, reverse=True)[:60]
+    visible_recs = [x for x in all_recs if not x["hidden"]]
+    if eff_status == "hidden":
+        pool = [x for x in all_recs if x["hidden"]]
+    elif eff_status == "inbox":
+        pool = [x for x in visible_recs if x["status"] == "inbox"]
+    elif eff_status == "topic":
+        pool = [x for x in visible_recs if x["status"] == "topic"]
+    else:
+        pool = visible_recs
+
+    # Facets
+    author_counts: dict[str, int] = {}
+    month_counts: dict[str, int] = {}
+    day_set: set[str] = set()
+    for rec in pool:
+        if rec["author"]:
+            author_counts[rec["author"]] = author_counts.get(rec["author"], 0) + 1
+        d = rec["day"]
+        if d:
+            day_set.add(d)
+            if len(d) >= 7:
+                m = d[:7]
+                month_counts[m] = month_counts.get(m, 0) + 1
+
+    tag_scope = pool if eff_status == "hidden" else visible_recs
+    tag_counts: dict[str, int] = {}
+    untagged_count = 0
+    for rec in tag_scope:
+        if not rec["tags"]:
+            untagged_count += 1
+        else:
+            for t in rec["tags"]:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+
+    authors = [
+        {"name": name, "count": cnt}
+        for name, cnt in sorted(author_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:100]
+    ]
+    months = [
+        {"month": m, "count": cnt}
+        for m, cnt in sorted(month_counts.items(), key=lambda kv: kv[0], reverse=True)
+    ]
+    days = sorted(day_set, reverse=True)[:60]
+    tags_list = [
+        {"name": name, "count": cnt}
+        for name, cnt in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    # Filtering
+    filtered = pool
+    if src_param in ("douyin_like", "douyin_favorite", "local"):
+        filtered = [x for x in filtered if x["source"] == src_param]
+    if author_clean:
+        filtered = [x for x in filtered if x["author"] == author_clean]
+    if tag_clean:
+        if tag_clean == "__untagged__":
+            filtered = [x for x in filtered if not x["tags"]]
+        else:
+            filtered = [x for x in filtered if tag_clean in x["tags"]]
+
+    now_dt = datetime.now(CN)
+    picked_period = "all"
+    if eff_period == "7d":
+        cutoff = (now_dt - timedelta(days=6)).strftime("%Y-%m-%d")
+        filtered = [x for x in filtered if x["day"] >= cutoff]
+        picked_period = "7d"
+    elif eff_period == "30d":
+        cutoff = (now_dt - timedelta(days=29)).strftime("%Y-%m-%d")
+        filtered = [x for x in filtered if x["day"] >= cutoff]
+        picked_period = "30d"
+    elif re.fullmatch(r"\d{4}-\d{2}", eff_period):
+        filtered = [x for x in filtered if x["day"].startswith(eff_period)]
+        picked_period = eff_period
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", eff_period):
+        filtered = [x for x in filtered if x["day"] == eff_period]
+        picked_period = eff_period
+
+    if q_clean:
+        next_filtered: list[dict[str, Any]] = []
+        for rec in filtered:
+            if rec["kind_src"] == "douyin":
+                if matched_dy_ids is not None and rec["db_id"] in matched_dy_ids:
+                    next_filtered.append(rec)
+            else:
+                it = rec["item"] or {}
+                hay = f"{it.get('title', '')}\n{it.get('author', '')}\n{it.get('excerpt', '')}\n{it.get('body', '')}".lower()
+                if q_low in hay:
+                    next_filtered.append(rec)
+        filtered = next_filtered
+
+    # Sorting
+    if eff_sort == "synced":
+        filtered.sort(key=lambda x: (x["syncedAt"], x["sortTs"], x["db_id"]), reverse=True)
+    elif eff_sort == "likes":
+        filtered.sort(key=lambda x: (x["diggCount"], x["commentCount"], x["sortTs"]), reverse=True)
+    elif eff_sort == "comments":
+        filtered.sort(key=lambda x: (x["commentCount"], x["diggCount"], x["sortTs"]), reverse=True)
+    elif eff_sort == "transcribed":
+        filtered.sort(key=lambda x: (1 if x["hasTranscript"] else 0, x["sortTs"], x["db_id"]), reverse=True)
+    else:
+        if eff_status == "hidden" and not sort:
+            filtered.sort(key=lambda x: (x["hiddenAt"], x["day"], x["sortTs"], x["db_id"]), reverse=True)
+        else:
+            filtered.sort(key=lambda x: (x["day"], x["sortTs"], x["db_id"]), reverse=True)
+
+    # Pagination
+    safe_offset = max(0, int(offset or 0))
+    safe_limit = max(1, min(int(limit or 30), 200))
+    total = len(filtered)
+    page_recs = filtered[safe_offset : safe_offset + safe_limit]
+    has_more = (safe_offset + len(page_recs)) < total
+
+    # Hydrate full Douyin rows for current page slice only
+    dy_ids = [r["db_id"] for r in page_recs if r["kind_src"] == "douyin"]
+    dy_map: dict[int, dict[str, Any]] = {}
+    if conn is not None and dy_ids:
+        placeholders = ",".join("?" for _ in dy_ids)
+        full_rows = conn.execute(
+            f"SELECT * FROM douyin_saved_items WHERE id IN ({placeholders})",
+            tuple(dy_ids),
+        ).fetchall()
+        for r in full_rows:
+            dy_map[int(r["id"])] = _format_douyin_saved_row(r)
+
+    items: list[dict[str, Any]] = []
+    for rec in page_recs:
+        if rec["kind_src"] == "douyin":
+            hydrated = dy_map.get(rec["db_id"])
+            if hydrated:
+                items.append(hydrated)
+        elif rec["item"] is not None:
+            items.append(rec["item"])
+
     douyin_meta = _load_douyin_saved_meta(conn)
-
-    filtered = all_items
-    if source and source in ("douyin_like", "douyin_favorite", "local"):
-        filtered = [x for x in filtered if x.get("source") == source]
-
-    picked_day = day if (day and day != "all" and day in days) else "all"
-    if picked_day != "all":
-        filtered = [x for x in filtered if x.get("day") == picked_day]
+    picked_day = picked_period if re.fullmatch(r"\d{4}-\d{2}-\d{2}", picked_period) else "all"
 
     return {
         "day": picked_day,
-        "latest": picked_day == "all" or (bool(days) and picked_day == days[0]),
+        "latest": picked_period == "all" or (bool(days) and picked_period == days[0]),
         "days": days,
         "cards": [],
-        "items": filtered,
-        "total": len(filtered),
+        "items": items,
+        "total": total,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "hasMore": has_more,
+        "status": eff_status,
+        "source": src_param if src_param in ("all", "douyin_like", "douyin_favorite", "local") else ("all" if eff_status == "hidden" else "all"),
+        "period": picked_period,
+        "sort": eff_sort,
+        "q": q_clean,
+        "author": author_clean,
+        "tag": tag_clean,
+        "authors": authors,
+        "months": months,
+        "tags": tags_list,
+        "untaggedCount": untagged_count,
         "counts": counts,
         "douyinMeta": douyin_meta,
     }

@@ -965,6 +965,46 @@ def reset_episode_merges(conn: sqlite3.Connection) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _load_muted_works(conn: sqlite3.Connection) -> set[str]:
+    row = conn.execute("SELECT v FROM kv WHERE k='review_muted_works'").fetchone()
+    if not row:
+        return set()
+    try:
+        data = json.loads(row["v"])
+        if isinstance(data, list):
+            return {str(x).strip() for x in data if ":" in str(x)}
+    except Exception:
+        pass
+    return set()
+
+
+def set_muted_works(conn: sqlite3.Connection, work_keys: list[str], muted: bool) -> dict[str, Any]:
+    """将指定作品（platform:work_id）设为置灰（沉底且不参与复盘均值/诊断统计）或恢复正常。"""
+    cleaned = [str(k).strip() for k in work_keys if ":" in str(k).strip()]
+    if not cleaned:
+        raise ValueError("缺少有效的 work_keys（格式应为 platform:work_id）")
+    cur = _load_muted_works(conn)
+    if muted:
+        cur.update(cleaned)
+    else:
+        for k in cleaned:
+            cur.discard(k)
+    ordered = sorted(cur)
+    conn.execute(
+        "INSERT OR REPLACE INTO kv(k, v) VALUES ('review_muted_works', ?)",
+        (json.dumps(ordered, ensure_ascii=False),),
+    )
+    conn.commit()
+    db.log_event(
+        conn,
+        "复盘",
+        "作品置灰",
+        "置灰不计复盘" if muted else "恢复参与复盘",
+        f"{len(cleaned)} 条作品（当前共置灰 {len(ordered)} 条）",
+    )
+    return {"ok": True, "muted": muted, "count": len(cleaned), "mutedTotal": len(ordered)}
+
+
 def _group_episodes(works: list[dict[str, Any]], overrides: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """把多平台发布的同一期视频按手动归并覆盖 + 标题相似度/发布时间自动归并为跨平台单期卡片。"""
     overrides = overrides or {}
@@ -1122,13 +1162,33 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         d["raw"] = _safe_raw(d.pop("raw_json", None))
         works.append(d)
     overrides = _load_episode_overrides(conn)
+    muted_set = _load_muted_works(conn)
+    active_works = [w for w in works if f"{w['platform']}:{w['work_id']}" not in muted_set]
     episodes = _group_episodes(works, overrides=overrides)
+    for ep in episodes:
+        wks = ep.get("workKeys") or [f"{pid}:{pw['work_id']}" for pid, pw in (ep.get("platforms") or {}).items()]
+        ep["workKeys"] = wks
+        ep["muted"] = bool(wks) and all(k in muted_set for k in wks)
+        if not ep["muted"] and any(k in muted_set for k in wks):
+            active_plats = [
+                pw for pid, pw in (ep.get("platforms") or {}).items()
+                if f"{pid}:{pw['work_id']}" not in muted_set
+            ]
+            ep["views"] = sum(int(pw.get("views") or 0) for pw in active_plats)
+            ep["likes"] = sum(int(pw.get("likes") or 0) for pw in active_plats)
+            ep["favorites"] = sum(int(pw.get("favorites") or 0) for pw in active_plats)
+            ep["comments"] = sum(int(pw.get("comments") or 0) for pw in active_plats)
+            ep["shares"] = sum(int(pw.get("shares") or 0) for pw in active_plats)
+            ep["inter"] = ep["likes"] + ep["comments"] + ep["favorites"] + ep["shares"]
+            ep["interRate"] = round((ep["inter"] / ep["views"]) * 100, 1) if ep["views"] else 0.0
 
-    # 1. 抖音作品分析（含 2秒跳出/留存、5秒完播、全片完播、均看时长、封面点击率、单条涨粉、主页访问）
+    # 1. 抖音作品分析（已置灰作品沉底展示，不计入任何中位数、图表与留存诊断）
     dy_works = [w for w in works if w["platform"] == "douyin"]
-    dy_views = [int(w["views"]) for w in dy_works]
-    dy_likes = [int(w["likes"]) for w in dy_works]
-    dy_favs = [int(w["favorites"]) for w in dy_works]
+    dy_active = [w for w in dy_works if f"douyin:{w['work_id']}" not in muted_set]
+    dy_stat_pool = dy_active
+    dy_views = [int(w["views"]) for w in dy_stat_pool]
+    dy_likes = [int(w["likes"]) for w in dy_stat_pool]
+    dy_favs = [int(w["favorites"]) for w in dy_stat_pool]
     med_views = int(round(median(dy_views))) if dy_views else 0
     med_likes = int(round(median(dy_likes))) if dy_likes else 0
     tot_dy_likes = sum(dy_likes)
@@ -1147,8 +1207,9 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     scatter: list[dict[str, Any]] = []
     hit_3x = 0
     for w in dy_works:
+        is_muted_w = f"douyin:{w['work_id']}" in muted_set
         mult = round(w["views"] / med_views, 1) if med_views > 0 else 1.0
-        if mult >= 3.0:
+        if not is_muted_w and mult >= 3.0:
             hit_3x += 1
         raw = w.get("raw") or {}
         c5s = _pct_or_none(raw.get("completion_5s"))
@@ -1162,24 +1223,27 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         hv = _inum(raw.get("home_visits"))
         fvp = _pct_or_none(raw.get("fan_view_pct"))
 
-        if c5s is not None:
-            vals_5s.append(c5s)
-        if b2s is not None:
-            vals_b2s.append(b2s)
-        if comp is not None:
-            vals_comp.append(comp)
-        if avg_s is not None:
-            vals_avg_s.append(round(avg_s, 1))
-        if ctr is not None:
-            vals_ctr.append(ctr)
-        if fg is not None:
-            tot_dy_fans_gained += fg
-            has_fans_gained = True
-        if hv is not None:
-            tot_dy_home_visits += hv
+        if not is_muted_w:
+            if c5s is not None:
+                vals_5s.append(c5s)
+            if b2s is not None:
+                vals_b2s.append(b2s)
+            if comp is not None:
+                vals_comp.append(comp)
+            if avg_s is not None:
+                vals_avg_s.append(round(avg_s, 1))
+            if ctr is not None:
+                vals_ctr.append(ctr)
+            if fg is not None:
+                tot_dy_fans_gained += fg
+                has_fans_gained = True
+            if hv is not None:
+                tot_dy_home_visits += hv
 
         scatter.append({
             "work_id": w["work_id"],
+            "workKey": f"douyin:{w['work_id']}",
+            "muted": is_muted_w,
             "title": w["title"],
             "sec": int(w["duration_sec"] or 0),
             "views": int(w["views"] or 0),
@@ -1212,8 +1276,10 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     med_ctr = round(median(vals_ctr), 1) if vals_ctr else None
     has_retention = bool(vals_5s or vals_b2s or vals_comp or vals_avg_s)
 
-    # 基于账号自身中位数打诊断标签，真正区分出优势项与短板项
+    # 基于账号自身中位数打诊断标签（已置灰作品跳过）
     for item in scatter:
+        if item.get("muted"):
+            continue
         mult = item["mult"]
         c5s = item["completion5sPct"]
         b2s = item["bounce2sPct"]
@@ -1236,11 +1302,13 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         elif mult < 0.6 and med_views > 0:
             item["diagTag"], item["diagTone"] = "📉 低于中位", "warn"
 
-    # 抖音留存诊断洞察（对比 3× 爆款 vs 普通视频）
+    scatter_active = [x for x in scatter if not x.get("muted")]
+
+    # 抖音留存诊断洞察（仅基于未置灰作品对比 3× 爆款 vs 普通视频）
     retention_insights: list[dict[str, str]] = []
     if has_retention:
-        hits_5s = [x["completion5sPct"] for x in scatter if x["mult"] >= 3.0 and x["completion5sPct"] is not None]
-        norm_5s = [x["completion5sPct"] for x in scatter if x["mult"] < 3.0 and x["completion5sPct"] is not None]
+        hits_5s = [x["completion5sPct"] for x in scatter_active if x["mult"] >= 3.0 and x["completion5sPct"] is not None]
+        norm_5s = [x["completion5sPct"] for x in scatter_active if x["mult"] < 3.0 and x["completion5sPct"] is not None]
         if hits_5s and norm_5s:
             h5, n5 = round(median(hits_5s), 1), round(median(norm_5s), 1)
             diff = round(h5 - n5, 1)
@@ -1255,14 +1323,14 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
                 "tag": "开头留存",
                 "html": f"近 {len(vals_5s)} 条抖音实测 <b>2 秒留存 {med_stay2s}%</b>（跳出 {med_b2s}%）、<b>5 秒完播 {med_5s}%</b>、平均观看 <b>{med_avg_s or 0} 秒</b>。",
             })
-        top_fan_w = max((x for x in scatter if (x["fansGained"] or 0) > 0), key=lambda x: x["fansGained"] or 0, default=None)
+        top_fan_w = max((x for x in scatter_active if (x["fansGained"] or 0) > 0), key=lambda x: x["fansGained"] or 0, default=None)
         if top_fan_w:
             retention_insights.append({
                 "cls": "g",
                 "tag": "涨粉王",
                 "html": f"单条最能涨粉的是「<b>{top_fan_w['title'][:24]}</b>」单条涨粉 <b>+{top_fan_w['fansGained']:,}</b>（主页访问 {top_fan_w['homeVisits'] or 0:,} · 封面点击 {top_fan_w['coverCtrPct'] or 0}%）。",
             })
-        worst_b2s = max((x for x in scatter if x["bounce2sPct"] is not None), key=lambda x: x["bounce2sPct"] or 0, default=None)
+        worst_b2s = max((x for x in scatter_active if x["bounce2sPct"] is not None), key=lambda x: x["bounce2sPct"] or 0, default=None)
         if worst_b2s and (worst_b2s["bounce2sPct"] or 0) >= 42.0:
             retention_insights.append({
                 "cls": "o",
@@ -1275,12 +1343,15 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
                 "tag": "封面点击",
                 "html": f"抖音封面点击率中位数 <b>{med_ctr}%</b>，累计通过作品带来 <b>+{tot_dy_fans_gained:,}</b> 涨粉与 <b>{tot_dy_home_visits:,}</b> 次主页访问。",
             })
-    elif dy_works:
+    elif dy_active:
         retention_insights.append({
             "cls": "o",
             "tag": "留存待同步",
             "html": "点右上角「<b>立即采流量</b>」即可从抖音创作者后台同步每条视频的 <b>2 秒跳出率、5 秒完播率、全片完播、均看时长、封面点击率与单条涨粉</b>。",
         })
+
+    # 正常作品排前，已置灰作品沉底排在末尾（供明细表展示与恢复）
+    scatter[:] = scatter_active + [x for x in scatter if x.get("muted")]
 
     # 2. 跨平台单期对比与多日快照（最多 20 期，附主力平台归因、留存、诊断结论）
     snap_rows = conn.execute(
@@ -1290,12 +1361,17 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     for sr in snap_rows:
         snaps_by_work.setdefault((sr["platform"], sr["work_id"]), []).append(dict(sr))
 
-    ep_views_all = [int(e["views"]) for e in episodes if int(e["views"]) > 0]
+    active_episodes = [e for e in episodes if not e.get("muted")]
+    stat_episodes = active_episodes
+    ep_views_all = [int(e["views"]) for e in stat_episodes if int(e["views"]) > 0]
     ep_med_views = int(round(median(ep_views_all))) if ep_views_all else 0
 
+    # 正常期次排前，已置灰期次沉底排在最下方
+    ordered_episodes = [e for e in episodes if not e.get("muted")] + [e for e in episodes if e.get("muted")]
     age_reviews: list[dict[str, Any]] = []
-    for i, ep in enumerate(episodes[:20]):
-        prev = episodes[i + 1] if i + 1 < len(episodes) else None
+    for i, ep in enumerate(ordered_episodes[:40]):
+        ep_muted = bool(ep.get("muted"))
+        prev = ordered_episodes[i + 1] if (not ep_muted and i + 1 < len(ordered_episodes) and not ordered_episodes[i + 1].get("muted")) else None
         prev_views = prev["views"] if prev else 0
         ratio = round(ep["views"] / prev_views, 1) if prev_views > 0 else None
         mult_acc = round(ep["views"] / ep_med_views, 1) if ep_med_views > 0 else 1.0
@@ -1314,14 +1390,17 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         tot_v = max(1, int(ep["views"] or 0))
         for pid, pw in sorted(ep["platforms"].items(), key=lambda kv: int(kv[1].get("views") or 0), reverse=True):
             pv = int(pw.get("views") or 0)
+            p_muted = f"{pid}:{pw['work_id']}" in muted_set
             p_inter = int(pw.get("likes") or 0) + int(pw.get("comments") or 0) + int(pw.get("favorites") or 0) + int(pw.get("shares") or 0)
             praw = pw.get("raw") or {}
             b2s = _pct_or_none(praw.get("bounce_2s"))
+            share_pct = 0.0 if (p_muted and not ep_muted) else (round((pv / tot_v) * 100, 1) if ep["views"] else 0.0)
             breakdown.append({
                 "platform": pid,
                 "name": platforms.PLATFORM_SPECS.get(pid, {}).get("name", pid),
+                "muted": p_muted,
                 "views": pv,
-                "sharePct": round((pv / tot_v) * 100, 1) if ep["views"] else 0.0,
+                "sharePct": share_pct,
                 "likes": int(pw.get("likes") or 0),
                 "favorites": int(pw.get("favorites") or 0),
                 "comments": int(pw.get("comments") or 0),
@@ -1338,19 +1417,23 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
                 "fansGained": _inum(praw.get("fans_gained")),
             })
 
-        lead = breakdown[0] if breakdown else None
-        dy_p = next((x for x in breakdown if x["platform"] == "douyin"), None)
+        lead = next((x for x in breakdown if not x.get("muted")), breakdown[0] if (ep_muted and breakdown) else None)
+        dy_p = next((x for x in breakdown if x["platform"] == "douyin" and not x.get("muted")), None)
         verdict_parts: list[str] = []
-        if lead and ep["views"] > 0:
-            verdict_parts.append(f"{lead['name']}贡献 {lead['sharePct']}% 流量为主力阵地")
-        if mult_acc >= 2.5:
-            verdict_parts.append(f"达全盘中位数 {mult_acc}×，属于明确爆款选题")
-        elif mult_acc <= 0.5 and ep_med_views > 0:
-            verdict_parts.append(f"仅为全盘中位数 {mult_acc}×，需检查选题切口或封面标题")
-        if dy_p and dy_p.get("completion5sPct") is not None:
-            verdict_parts.append(f"抖音 5 秒完播 {dy_p['completion5sPct']}% · 2 秒留存 {dy_p['stay2sPct']}%")
-        if ep["platformCount"] == 1:
-            verdict_parts.append("仅在单平台采到，建议检查其余平台是否漏发或标题差异过大")
+        if ep_muted:
+            verdict_text = "该期已置灰，不参与复盘均值、爆款倍数与诊断统计。"
+        else:
+            if lead and ep["views"] > 0:
+                verdict_parts.append(f"{lead['name']}贡献 {lead['sharePct']}% 流量为主力阵地")
+            if mult_acc >= 2.5:
+                verdict_parts.append(f"达全盘中位数 {mult_acc}×，属于明确爆款选题")
+            elif mult_acc <= 0.5 and ep_med_views > 0:
+                verdict_parts.append(f"仅为全盘中位数 {mult_acc}×，需检查选题切口或封面标题")
+            if dy_p and dy_p.get("completion5sPct") is not None:
+                verdict_parts.append(f"抖音 5 秒完播 {dy_p['completion5sPct']}% · 2 秒留存 {dy_p['stay2sPct']}%")
+            if ep["platformCount"] == 1:
+                verdict_parts.append("仅在单平台采到，建议检查其余平台是否漏发或标题差异过大")
+            verdict_text = "；".join(verdict_parts) if verdict_parts else "已采集跨平台实测数据。"
 
         age_reviews.append({
             "id": ep["id"],
@@ -1360,6 +1443,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
             "duration_sec": ep["duration_sec"],
             "platformCount": ep["platformCount"],
             "manualMerged": bool(ep.get("manualMerged")),
+            "muted": ep_muted,
             "workKeys": ep.get("workKeys") or [],
             "diagMeta": {
                 "method": "规则推断",
@@ -1380,7 +1464,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
             "leadPlatform": lead["platform"] if lead else "",
             "leadName": lead["name"] if lead else "",
             "leadSharePct": lead["sharePct"] if lead else 0.0,
-            "verdict": "；".join(verdict_parts) if verdict_parts else "已采集跨平台实测数据。",
+            "verdict": verdict_text,
             "platformBreakdown": breakdown,
             "platforms": {
                 pid: {k: v for k, v in pw.items() if k != "raw"}
@@ -1426,29 +1510,29 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
                 "html": f"当前全网实测总粉 <b>{tot_fans:,}</b>，主力阵地为 <b>{lead['name']} {lead['total']:,}</b>（持续每日采数后将自动显示 7 日净增）。",
             })
 
-    if episodes:
-        latest = episodes[0]
+    if active_episodes:
+        latest = active_episodes[0]
         plat_names = " / ".join(platforms.PLATFORM_SPECS.get(p, {}).get("name", p) for p in latest["platforms"])
         insights.append({
             "cls": "o",
             "tag": "最新期",
             "html": f"「<b>{latest['nick']}</b>」已覆盖 {plat_names}，全网实测播放 <b>{latest['views']:,}</b>、总互动 <b>{latest['inter']:,}</b>（互动率 {latest['interRate']}%）。",
         })
-        top_ep = max(episodes, key=lambda e: e["views"])
+        top_ep = max(active_episodes, key=lambda e: e["views"])
         insights.append({
             "cls": "b",
             "tag": "代表作",
             "html": f"已采作品中最高播放是「<b>{top_ep['nick']}</b>」<b>{top_ep['views']:,}</b> 播放（收藏 {top_ep['favorites']:,} · 赞 {top_ep['likes']:,}）。",
         })
 
-    if dy_works:
+    if dy_active:
         ret_bit = f" · 5s 完播 <b>{med_5s}%</b>" if med_5s is not None else ""
         insights.append({
             "cls": "p",
             "tag": "抖音",
-            "html": f"近 {len(dy_works)} 条抖音实测中位播放 <b>{med_views:,}</b>{ret_bit}，收藏/赞比 <b>{fav_like_pct}%</b>，3× 以上爆款 <b>{hit_3x} 条</b>。",
+            "html": f"近 {len(dy_active)} 条抖音实测中位播放 <b>{med_views:,}</b>{ret_bit}，收藏/赞比 <b>{fav_like_pct}%</b>，3× 以上爆款 <b>{hit_3x} 条</b>。",
         })
-    elif not episodes:
+    elif not active_episodes:
         insights.append({
             "cls": "o",
             "tag": "待采集",
@@ -1458,7 +1542,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     # 5. 结构化周报（weeklyBrief：可视化叙事复盘）+ 可复制 Markdown 周报（weeklyReport）
     now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M")
     plat_stats: dict[str, dict[str, Any]] = {}
-    for w in works:
+    for w in active_works:
         pid = w["platform"]
         st = plat_stats.setdefault(pid, {"count": 0, "views": 0, "inter": 0})
         st["count"] += 1
@@ -1492,8 +1576,8 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
 
     # 发生了什么（叙事卡片）
     what_happened: list[dict[str, str]] = []
-    if episodes:
-        latest = episodes[0]
+    if stat_episodes:
+        latest = stat_episodes[0]
         latest_mult = round(latest["views"] / ep_med_views, 1) if ep_med_views else 1.0
         what_happened.append({
             "tone": "good" if latest_mult >= 1.2 else ("warn" if latest_mult < 0.7 else "accent"),
@@ -1519,7 +1603,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
             "detail": f"封面点击率中位数 {med_ctr or 0}%，全片完播中位数 {med_comp or 0}%。"
                       + ("前 5 秒钩子健康，继续把核心结果/冲突压到前 3 秒。" if (med_5s or 0) >= 35 else "5 秒完播偏弱，下期剪辑优先砍掉寒暄、直接抛反差结论。"),
         })
-    elif dy_works:
+    elif dy_active:
         what_happened.append({
             "tone": "accent",
             "tag": "内容变现/干货信号",
@@ -1537,7 +1621,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
                        if weak_p else "当前各已采平台分发均衡，建议持续保持多平台同日上线以便做 1/3/7 天同龄复盘。"),
         })
 
-    # 红黑榜：Top 3 爆款 vs 需优化作品
+    # 红黑榜：Top 3 爆款 vs 需优化作品（仅基于未置灰期次）
     winners = [
         {
             "title": e["title"],
@@ -1548,9 +1632,9 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
             "platformCount": e["platformCount"],
             "reason": f"全网中位数 {round(e['views'] / ep_med_views, 1) if ep_med_views else 1.0}× · 互动率 {e['interRate']}%",
         }
-        for e in sorted(episodes, key=lambda x: x["views"], reverse=True)[:3]
+        for e in sorted(stat_episodes, key=lambda x: x["views"], reverse=True)[:3]
     ]
-    recent_pool = [x for x in scatter[:12] if x["views"] > 0]
+    recent_pool = [x for x in scatter_active[:12] if x["views"] > 0]
     watchouts = [
         {
             "title": x["title"],
@@ -1607,11 +1691,11 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         "cta": "看跨平台单期复盘 ›",
     })
 
-    if episodes:
+    if active_episodes:
         lead_ep = winners[0]
         headline = (
             f"全网实测 {tot_fans:,} 粉（近 7 天 {'+' if tot_d7 >= 0 else ''}{tot_d7:,}），"
-            f"已复盘 {len(works)} 条作品（{len(episodes)} 期）；代表作《{lead_ep['title'][:18]}》拿到 {lead_ep['views']:,} 播放"
+            f"已复盘 {len(active_works)} 条作品（{len(active_episodes)} 期）；代表作《{lead_ep['title'][:18]}》拿到 {lead_ep['views']:,} 播放"
             + (f"，抖音 5 秒完播中位数 {med_5s}%。" if med_5s is not None else "。")
         )
     else:
@@ -1631,7 +1715,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         "aiMemo": ai_memo,
         "kpis": [
             {"lab": "全网实测总粉", "val": f"{tot_fans:,}", "sub": f"近 7 天 {'+' if tot_d7 >= 0 else ''}{tot_d7:,}", "tone": "good" if tot_d7 > 0 else ""},
-            {"lab": "已入库作品 / 期次", "val": f"{len(works)} / {len(episodes)}", "sub": f"累计 {tot_all_views:,} 播放", "tone": ""},
+            {"lab": "已入库作品 / 期次", "val": f"{len(active_works)} / {len(active_episodes)}", "sub": f"累计 {tot_all_views:,} 播放", "tone": ""},
             {"lab": "抖音中位播放", "val": f"{med_views:,}" if med_views else "–", "sub": f"3× 爆款 {hit_3x} 条 · 收藏赞比 {fav_like_pct}%", "tone": "accent"},
             {
                 "lab": "抖音 5s 完播 / 2s 留存",
@@ -1657,7 +1741,7 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     fan_line = " · ".join(f"{x['name']} {x['total']:,}" for x in fan_summary) or "暂无粉丝数据"
     top3_lines = "\n".join(
         f"  {i + 1}. 《{e['title'][:32]}》 {e['views']:,} 播放 · {e['inter']:,} 互动（{e['published_at'] or '日期未标'}）"
-        for i, e in enumerate(episodes[:5])
+        for i, e in enumerate(active_episodes[:5])
     ) or "  （点击右上角「立即采流量」拉取真实作品数据）"
     action_lines = "\n".join(f"  - [{a['priority']}] {a['title']}" for a in next_actions)
     weekly_report = (
@@ -1681,13 +1765,13 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
     day_30_ago = (today_dt - timedelta(days=30)).isoformat()
     week_start_s = week_start_dt.isoformat()
 
-    # 按单期计算本周已发条数 & 过去 30 天触达（只统计真实已发且带日期的作品）
-    weekly_eps = [e for e in episodes if (e.get("published_at") or "") >= week_start_s]
-    eps_30d = [e for e in episodes if (e.get("published_at") or "") >= day_30_ago]
-    reach_30d = sum(int(w.get("views") or 0) for w in works if (w.get("published_at") or "") >= day_30_ago)
+    # 按单期计算本周已发条数 & 过去 30 天触达（仅统计未置灰且真实已发带日期的作品）
+    weekly_eps = [e for e in active_episodes if (e.get("published_at") or "") >= week_start_s]
+    eps_30d = [e for e in active_episodes if (e.get("published_at") or "") >= day_30_ago]
+    reach_30d = sum(int(w.get("views") or 0) for w in active_works if (w.get("published_at") or "") >= day_30_ago)
 
     # 距上次发布的天数
-    pub_dates = sorted([e["published_at"] for e in episodes if len(str(e.get("published_at") or "")) >= 10], reverse=True)
+    pub_dates = sorted([e["published_at"] for e in active_episodes if len(str(e.get("published_at") or "")) >= 10], reverse=True)
     last_pub_date = pub_dates[0][:10] if pub_dates else ""
     days_since_last: int | None = None
     if last_pub_date:
@@ -1696,8 +1780,8 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         except Exception:
             days_since_last = None
 
-    # 实测单期均触达 & 中位触达（只用有播放量的期次算，避免无阅读量字段的图文拉低均值）
-    ep_views_nonzero = [int(e["views"]) for e in episodes if int(e.get("views") or 0) > 0]
+    # 实测单期均触达 & 中位触达（只用有播放量的未置灰期次算，避免无阅读量字段的图文拉低均值）
+    ep_views_nonzero = [int(e["views"]) for e in active_episodes if int(e.get("views") or 0) > 0]
     avg_reach_ep = int(round(sum(ep_views_nonzero) / len(ep_views_nonzero))) if ep_views_nonzero else 0
     med_reach_ep = int(round(median(ep_views_nonzero))) if ep_views_nonzero else 0
 
@@ -1709,12 +1793,12 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
             "views": int(e["views"]),
             "platformCount": int(e["platformCount"]),
         }
-        for e in reversed(episodes[:16])
+        for e in reversed(active_episodes[:16])
         if int(e.get("views") or 0) > 0
     ]
 
     platform_views = {
-        pid: sum(int(w.get("views") or 0) for w in works if w["platform"] == pid)
+        pid: sum(int(w.get("views") or 0) for w in active_works if w["platform"] == pid)
         for pid in platforms.PLAT_ORDER
     }
 
@@ -1722,6 +1806,10 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         "hasLiveWorks": len(works) > 0,
         "totalWorks": len(works),
         "totalEpisodes": len(episodes),
+        "activeWorksCount": len(active_works),
+        "activeEpisodesCount": len(active_episodes),
+        "mutedWorksCount": len(muted_set),
+        "mutedEpisodesCount": sum(1 for e in age_reviews if e.get("muted")),
         "lastMetricsAt": last_at_row["v"] if last_at_row else "未采集",
         "hasManualOverrides": bool(overrides),
         "syncState": db.get_sync_state_map(conn),
@@ -1746,9 +1834,11 @@ def build_analytics(conn: sqlite3.Connection) -> dict[str, Any]:
         "episodes": episodes[:20],
         "works": works[:60],
         "douyin": {
-            "count": len(dy_works),
-            "sampleCount": len(dy_works),
-            "lowSample": 0 < len(dy_works) < 10,
+            "count": len(dy_active),
+            "totalCount": len(dy_works),
+            "mutedCount": len(dy_works) - len(dy_active),
+            "sampleCount": len(dy_active),
+            "lowSample": 0 < len(dy_active) < 10,
             "diagMethod": "基于账号中位数规则推断",
             "medianViews": med_views,
             "medianLikes": med_likes,

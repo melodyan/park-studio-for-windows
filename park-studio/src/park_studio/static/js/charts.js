@@ -255,7 +255,7 @@
 
   PS.drawDouyinScatter = function (el, rawPts, medViews) {
     if (!el) return;
-    const pts = Array.isArray(rawPts) ? rawPts.filter(p => (p.views || 0) > 0 || (p.sec || 0) > 0) : [];
+    const pts = Array.isArray(rawPts) ? rawPts.filter(p => !p.muted && ((p.views || 0) > 0 || (p.sec || 0) > 0)) : [];
     if (!pts.length) {
       el.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:180px;color:var(--ink-3);font-size:13px">暂无抖音作品实测数据 · 点击右上角「立即采流量」即可自动绘制真实散点图</div>';
       return;
@@ -316,7 +316,7 @@
   PS.drawDouyinRetention = function (el, rawPts, med5s) {
     if (!el) return;
     const pts = (Array.isArray(rawPts) ? rawPts : [])
-      .filter(p => p.completion5sPct != null || p.stay2sPct != null)
+      .filter(p => !p.muted && (p.completion5sPct != null || p.stay2sPct != null))
       .slice(0, 14)
       .reverse();
     if (!pts.length) {

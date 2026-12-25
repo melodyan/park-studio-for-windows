@@ -837,6 +837,8 @@
 
     let body = '';
     let sortedDy = [...(dy.scatter || [])];
+    const dyHasAny = (dy.totalCount ?? dy.scatter?.length ?? dy.count ?? 0) > 0;
+    const dyActiveCount = dy.sampleCount ?? dy.count ?? 0;
     let filteredAge = [...ageAll];
 
     if (revTab === 'douyin') {
@@ -844,8 +846,10 @@
       else if (dySort === 'c5s') sortedDy.sort((a, b) => (b.completion5sPct ?? -1) - (a.completion5sPct ?? -1));
       else if (dySort === 'stay2s') sortedDy.sort((a, b) => (b.stay2sPct ?? -1) - (a.stay2sPct ?? -1));
       else if (dySort === 'fans') sortedDy.sort((a, b) => (b.fansGained ?? -1) - (a.fansGained ?? -1));
+      // 置灰作品固定沉底，并保持 sortedDy 与 data-next-idx 一致
+      sortedDy.sort((a, b) => Number(Boolean(a.muted)) - Number(Boolean(b.muted)));
 
-      if (!dy.count) {
+      if (!dyHasAny) {
         body = PS.previewCard({
           badge: '示例预览 · 接入真实数据后自动替换',
           title: '尚未采集到抖音作品与留存数据',
@@ -855,7 +859,7 @@
           primaryBtn: `<button class="btn primary s" onclick="document.getElementById('revCollectBtn')?.click()">${PS.icon('refresh', 'sm')}立即采流量</button>`,
         });
       } else {
-        const sampleBadge = `<span class="pill" style="font-size:11px">规则推断 · 基于 ${dy.count} 条实测作品</span>${dy.lowSample ? '<span class="pill wait" style="font-size:11px">样本不足 10 条，仅供参考</span>' : ''}`;
+        const sampleBadge = `<span class="pill" style="font-size:11px">规则推断 · 基于 ${dyActiveCount} 条实测作品</span>${dy.mutedCount ? `<span class="pill" style="font-size:11px">已排除 ${dy.mutedCount} 条置灰</span>` : ''}${dy.lowSample ? '<span class="pill wait" style="font-size:11px">样本不足 10 条，仅供参考</span>' : ''}`;
         body = `
         <div class="kpi-row">
           <div class="kpi-card">
@@ -909,7 +913,7 @@
           </div>
           <div class="card stack">
             <div class="card-h">
-              <h3>时长 × 播放散点图（真实采集 ${dy.count || 0} 条）</h3>
+              <h3>时长 × 播放散点图（参与复盘 ${dyActiveCount} 条）</h3>
               <span class="sub">金色圆点 = 高于中位数 3 倍以上 · 悬停看完整留存与涨粉</span>
             </div>
             <div class="chart-box tall" id="dyScatter"></div>
@@ -947,14 +951,15 @@
                 <th class="n">赞 · 藏 · 评</th>
                 <th class="n">操作</th>
               </tr></thead>
-              <tbody>${sortedDy.map((w, idx) => `<tr>
+              <tbody>${sortedDy.map((w, idx) => `<tr style="${w.muted ? 'opacity:.45;filter:grayscale(.65)' : ''}">
                 <td>
                   <a href="${PS.esc(w.url || '#')}" target="_blank" rel="noopener" style="font-weight:600;display:block">${PS.esc(w.title)}</a>
-                  ${w.diagTag ? `<span class="pill ${w.diagTone || ''}" style="font-size:10.5px;padding:1px 6px;margin-top:4px;display:inline-flex">${PS.esc(w.diagTag)}</span>` : ''}
+                  ${w.muted ? '<span class="pill" style="font-size:10.5px;padding:1px 6px;margin-top:4px;margin-right:4px;display:inline-flex">已置灰 · 不计统计</span>' : ''}
+                  ${w.diagTag && !w.muted ? `<span class="pill ${w.diagTone || ''}" style="font-size:10.5px;padding:1px 6px;margin-top:4px;display:inline-flex">${PS.esc(w.diagTag)}</span>` : ''}
                 </td>
                 <td class="mono sub" style="font-size:12px;white-space:nowrap">${PS.esc(w.published_at || '–')}</td>
                 <td class="n mono sub">${fmtDur(w.sec)}</td>
-                <td class="n" style="white-space:nowrap"><b>${PS.fmt(w.views)}</b> <span class="pill ${w.mult >= 3 ? 'accent' : ''}" style="font-size:11px;padding:1px 6px">${w.mult}×</span></td>
+                <td class="n" style="white-space:nowrap"><b>${PS.fmt(w.views)}</b> <span class="pill ${w.mult >= 3 && !w.muted ? 'accent' : ''}" style="font-size:11px;padding:1px 6px">${w.mult}×</span></td>
                 <td class="n" style="white-space:nowrap">
                   ${retBar(w.stay2sPct, (w.bounce2sPct || 0) >= 42 ? 'warn' : ((w.stay2sPct || 0) >= 65 ? 'good' : ''))}
                   ${w.bounce2sPct != null ? `<div class="sub" style="font-size:10.5px">跳出 ${w.bounce2sPct}%</div>` : ''}
@@ -970,7 +975,10 @@
                   ${w.homeVisits ? `<div class="sub" style="font-size:10.5px">主页 ${PS.kfmt(w.homeVisits)}</div>` : ''}
                 </td>
                 <td class="n mono sub" style="font-size:12px;white-space:nowrap">${PS.fmt(w.likes)} / ${PS.fmt(w.favorites)} / ${PS.fmt(w.comments)}</td>
-                <td class="n"><button type="button" class="btn s ${w.mult >= 3 ? 'primary' : ''}" data-next-idx="${idx}">反推选题</button></td>
+                <td class="n" style="white-space:nowrap">
+                  <button type="button" class="btn s ${w.mult >= 3 && !w.muted ? 'primary' : ''}" data-next-idx="${idx}">反推选题</button>
+                  <button type="button" class="btn s" data-mute-wk="${PS.esc(w.workKey || `douyin:${w.work_id}`)}" data-mute-to="${w.muted ? '0' : '1'}" title="${w.muted ? '恢复参与复盘统计' : '置灰并沉底，不计入复盘均值与诊断'}">${w.muted ? '恢复' : '置灰'}</button>
+                </td>
               </tr>`).join('')}</tbody>
             </table></div>
           </section>
@@ -981,6 +989,8 @@
       if (ageFilter === 'multi') filteredAge = filteredAge.filter(e => (e.platformCount || Object.keys(e.platforms || {}).length) >= 2);
       if (ageSort === 'views') filteredAge.sort((a, b) => (b.views || 0) - (a.views || 0));
       else if (ageSort === 'inter') filteredAge.sort((a, b) => (b.interRate || 0) - (a.interRate || 0));
+      // 无论按什么排序，已置灰期次始终沉底显示在最下方
+      filteredAge.sort((a, b) => Number(Boolean(a.muted)) - Number(Boolean(b.muted)));
       if (ageSelIdx >= filteredAge.length) ageSelIdx = 0;
 
       const multiCount = ageAll.filter(e => (e.platformCount || Object.keys(e.platforms || {}).length) >= 2).length;
@@ -1002,7 +1012,7 @@
           interRate: pw.views ? Math.round(((pw.likes + pw.favorites + pw.comments + (pw.shares || 0)) / pw.views) * 1000) / 10 : 0,
           url: pw.url || '',
         }))) : [];
-        const dyEntry = bdown.find(x => x.platform === 'douyin' && (x.completion5sPct != null || x.stay2sPct != null));
+        const dyEntry = bdown.find(x => x.platform === 'douyin' && !x.muted && (x.completion5sPct != null || x.stay2sPct != null));
 
         body = `
           <div class="row" style="flex-wrap:wrap;gap:10px">
@@ -1022,12 +1032,12 @@
           ${!cur ? '<div class="card"><span class="sub">当前筛选下暂无期次，请切回「全部期次」。</span></div>' : `
           <div class="ep-split">
             <div class="ep-list">
-              ${filteredAge.map((ep, i) => `<button type="button" class="ep-item ${i === ageSelIdx ? 'on' : ''}" data-age-idx="${i}">
+              ${filteredAge.map((ep, i) => `<button type="button" class="ep-item ${i === ageSelIdx ? 'on' : ''}" data-age-idx="${i}" style="${ep.muted ? 'opacity:.46;filter:grayscale(.65)' : ''}">
                 <div class="row" style="gap:6px">
-                  <span class="pill ${i === ageSelIdx ? 'accent' : ''}" style="font-size:11px;padding:1px 7px">${PS.esc(ep.published_at || '近期')}</span>
-                  <span class="sub" style="font-size:11.5px">${ep.platformCount || Object.keys(ep.platforms || {}).length} 平台</span>
+                  <span class="pill ${i === ageSelIdx && !ep.muted ? 'accent' : ''}" style="font-size:11px;padding:1px 7px">${PS.esc(ep.published_at || '近期')}</span>
+                  ${ep.muted ? '<span class="pill" style="font-size:10.5px;padding:1px 6px">已置灰</span>' : `<span class="sub" style="font-size:11.5px">${ep.platformCount || Object.keys(ep.platforms || {}).length} 平台</span>`}
                   <span class="grow"></span>
-                  ${ep.multVsAccount != null ? `<span class="pill ${ep.multVsAccount >= 2.5 ? 'good' : ''}" style="font-size:10.5px;padding:1px 6px">${ep.multVsAccount}×</span>` : ''}
+                  ${!ep.muted && ep.multVsAccount != null ? `<span class="pill ${ep.multVsAccount >= 2.5 ? 'good' : ''}" style="font-size:10.5px;padding:1px 6px">${ep.multVsAccount}×</span>` : ''}
                 </div>
                 <b class="clip2" style="font-size:13.5px;line-height:1.38">${PS.esc(ep.title)}</b>
                 <div class="row" style="gap:8px;font-size:12px">
@@ -1043,14 +1053,16 @@
               <div class="row" style="flex-wrap:wrap;gap:8px;align-items:flex-start">
                 <div class="grow min0">
                   <div class="row" style="gap:6px;margin-bottom:6px;flex-wrap:wrap">
-                    <span class="pill accent">${PS.esc(cur.published_at || '已发布')}</span>
+                    <span class="pill ${cur.muted ? '' : 'accent'}">${PS.esc(cur.published_at || '已发布')}</span>
+                    ${cur.muted ? '<span class="pill">已置灰 · 沉底不计统计</span>' : ''}
                     <span class="pill">已归并 ${bdown.length} 平台</span>
                     ${cur.duration_sec ? `<span class="pill">时长 ${fmtDur(cur.duration_sec)}</span>` : ''}
-                    ${cur.ratio != null ? `<span class="pill ${cur.ratio >= 1 ? 'good' : 'warn'}">较上期 ${cur.ratio}×</span>` : ''}
+                    ${!cur.muted && cur.ratio != null ? `<span class="pill ${cur.ratio >= 1 ? 'good' : 'warn'}">较上期 ${cur.ratio}×</span>` : ''}
                   </div>
                   <h2 class="m0" style="font-size:19px;line-height:1.35">${PS.esc(cur.title)}</h2>
                 </div>
                 <div class="row" style="gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn s" id="toggleMuteEpBtn" title="${cur.muted ? '恢复此期参与复盘统计与正常排序' : '置灰此期并沉底，不计入中位数、爆款倍数与诊断'}">${cur.muted ? '恢复参与复盘' : '置灰沉底'}</button>
                   <button type="button" class="btn s" id="mergeEpBtn">合并其他期次到此期</button>
                   ${an.hasManualOverrides ? '<button type="button" class="btn s" id="resetMergeBtn">恢复自动归并</button>' : ''}
                   <button type="button" class="btn primary s" data-next-ep="${PS.esc(cur.title)}" data-next-views="${cur.views || 0}">${PS.icon('spark', 'sm')}爆款反推下期 10 选题</button>
@@ -1102,8 +1114,8 @@
                 <tbody>${bdown.map(p => {
                   const wid = cur.platforms?.[p.platform]?.work_id || '';
                   const wkey = wid ? `${p.platform}:${wid}` : '';
-                  return `<tr>
-                  <td><span class="row" style="gap:6px">${PS.plogo(p.platform, 15)}<b>${PS.esc(p.name)}</b></span></td>
+                  return `<tr style="${p.muted ? 'opacity:.48;filter:grayscale(.65)' : ''}">
+                  <td><span class="row" style="gap:6px">${PS.plogo(p.platform, 15)}<b>${PS.esc(p.name)}</b>${p.muted ? '<span class="pill" style="font-size:10px;padding:0 5px">已置灰</span>' : ''}</span></td>
                   <td class="n"><b>${PS.fmt(p.views)}</b></td>
                   <td class="n mono sub">${p.sharePct}%</td>
                   <td class="n mono">${PS.fmt(p.likes)}</td>
@@ -1142,7 +1154,7 @@
         <section class="wb-hero">
           <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center">
             <span class="pill accent">经营周报 · ${PS.esc(wb.generatedAt || '')}</span>
-            <span class="pill">规则汇总 · 基于 ${an.totalWorks || 0} 条实测作品</span>
+            <span class="pill">规则汇总 · 基于 ${an.activeWorksCount ?? an.totalWorks ?? 0} 条实测作品${an.mutedWorksCount ? `（已排除 ${an.mutedWorksCount} 条置灰）` : ''}</span>
             <span class="grow"></span>
             <button type="button" class="btn primary s" id="aiWeeklyBtn">${PS.icon('spark', 'sm')}✨ AI 深度解读本周</button>
             <button type="button" class="btn s" id="copyWeeklyBtn">复制飞书 / Markdown 周报</button>
@@ -1264,15 +1276,44 @@
       </div>
       ${body}
     `);
-    if (revTab === 'douyin' && dy.count) {
-      PS.drawDouyinRetention(main.querySelector('#dyRetentionChart'), dy.scatter, dy.median5sPct);
-      PS.drawDouyinScatter(main.querySelector('#dyScatter'), dy.scatter, dy.medianViews);
+    if (revTab === 'douyin' && dyHasAny) {
+      const dyActiveScatter = (dy.scatter || []).filter(w => !w.muted);
+      PS.drawDouyinRetention(main.querySelector('#dyRetentionChart'), dyActiveScatter, dy.median5sPct);
+      PS.drawDouyinScatter(main.querySelector('#dyScatter'), dyActiveScatter, dy.medianViews);
       main.querySelectorAll('[data-dysort]').forEach(b => b.onclick = () => { dySort = b.dataset.dysort; PS.pages.review('douyin'); });
+      main.querySelectorAll('[data-mute-wk]').forEach(b => b.onclick = async () => {
+        const wk = b.dataset.muteWk;
+        const toMuted = b.dataset.muteTo === '1';
+        try {
+          const res = await PS.api('POST', '/api/review/works/mute', { work_keys: [wk], muted: toMuted });
+          if (res.analytics) PS.S.analytics = res.analytics;
+          PS.save();
+          PS.toast(toMuted ? '已置灰并沉底（不计入复盘均值）✓' : '已恢复参与复盘统计 ✓', 'good');
+          PS.pages.review('douyin');
+        } catch (err) { PS.toast(err.message || '操作失败', 'warn'); }
+      });
     }
     if (revTab === 'age') {
       main.querySelectorAll('[data-af]').forEach(b => b.onclick = () => { ageFilter = b.dataset.af; ageSelIdx = 0; PS.pages.review('age'); });
       main.querySelectorAll('[data-as]').forEach(b => b.onclick = () => { ageSort = b.dataset.as; ageSelIdx = 0; PS.pages.review('age'); });
       main.querySelectorAll('[data-age-idx]').forEach(b => b.onclick = () => { ageSelIdx = +b.dataset.ageIdx; PS.pages.review('age'); });
+      main.querySelector('#toggleMuteEpBtn')?.addEventListener('click', async () => {
+        const cur = filteredAge[ageSelIdx] || filteredAge[0];
+        if (!cur) return;
+        const wks = (cur.workKeys && cur.workKeys.length)
+          ? cur.workKeys
+          : Object.entries(cur.platforms || {}).map(([pid, pw]) => `${pid}:${pw.work_id}`).filter(k => !k.endsWith(':'));
+        if (!wks.length) return PS.toast('未找到可置灰的作品 ID', 'warn');
+        const toMuted = !cur.muted;
+        try {
+          const res = await PS.api('POST', '/api/review/works/mute', { work_keys: wks, muted: toMuted });
+          if (res.analytics) PS.S.analytics = res.analytics;
+          PS.save();
+          ageSelIdx = 0;
+          PS.toast(toMuted ? '已将本期置灰并沉底（不计入复盘均值与诊断）✓' : '已恢复本期参与复盘统计 ✓', 'good');
+          PS.pages.review('age');
+        } catch (err) { PS.toast(err.message || '操作失败', 'warn'); }
+      });
       main.querySelectorAll('[data-split-wk]').forEach(b => b.onclick = async () => {
         const wk = b.dataset.splitWk;
         try {

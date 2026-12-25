@@ -4,7 +4,9 @@
   const PS = window.PS;
 
   // ==================== 选题 · 找：日报 · 对标（#source，完整对齐管理员版 topic-studio） ====================
-  let srcTab = 'newsletter', srcIdx = 0, srcDay = '', savedDay = 'all', savedSource = 'all', srcItemId = '', savedSelKey = '';
+  let srcTab = 'newsletter', srcIdx = 0, srcDay = '', savedDay = 'all', savedSource = 'all', savedStatus = 'inbox', savedQ = '', savedAuthor = '', savedTag = '', savedPeriod = 'all', savedSort = 'latest', savedOffset = 0, srcItemId = '', savedSelKey = '';
+  const SAVED_PAGE_SIZE = 30;
+  const PRESET_SAVED_TAGS = ['选题灵感', '钩子参考', '口播结构', '剪辑参考', '商业变现'];
   const issueCache = new Map();
   const savedCache = new Map();
   const itemDetailCache = new Map();
@@ -86,7 +88,7 @@
     `;
   }
 
-  function renderNoteReader(cur) {
+  function renderNoteReader(cur, allGlobalTags = []) {
     if (!cur) return '<p class="sub" style="padding:36px 0;text-align:center">暂无内容</p>';
     const isDouyin = cur.source === 'douyin_like' || cur.source === 'douyin_favorite';
     const meta = [cur.author, cur.site, cur.date || (cur.day ? cnMonthDay(cur.day) : '')].filter(Boolean).join(' · ');
@@ -102,6 +104,28 @@
     if (isDouyin) {
       const hasExt = Boolean(cur.hasTranscript || (cur.comments && cur.comments.length));
       const extractBtn = `<button class="btn ${hasExt ? '' : 'primary'} s" type="button" id="extractDouyinBtn" data-force="${hasExt ? '1' : '0'}">${hasExt ? '重新提取原文与热评' : '🎙️ 提取转写原文 & 热评'}</button>`;
+      const hideBtn = cur.hidden
+        ? `<button class="btn s" type="button" id="toggleHideDouyinBtn" data-hide="0" title="恢复到个人收藏列表">恢复到收藏</button>`
+        : `<button class="btn danger s" type="button" id="toggleHideDouyinBtn" data-hide="1" title="仅从本地移除，不动抖音端红心，下次同步自动跳过">本地移除</button>`;
+      const backInboxBtn = (cur.status === 'topic' && !cur.hidden)
+        ? `<button class="btn s" type="button" id="toggleStatusDouyinBtn" data-next-st="inbox" title="移回待看收件箱">移回待看</button>`
+        : '';
+      const curTags = Array.isArray(cur.tags) ? cur.tags : [];
+      const suggestTags = Array.from(new Set([...(Array.isArray(allGlobalTags) ? allGlobalTags : []), ...PRESET_SAVED_TAGS]))
+        .filter(t => t && !curTags.includes(t))
+        .slice(0, 8);
+      const tagsEditorHtml = `
+        <div class="saved-tags-box" id="savedTagsBox">
+          <div class="row wrap" style="gap:6px;align-items:center">
+            <span class="sub" style="font-size:11.5px;flex-shrink:0">标签：</span>
+            ${curTags.map(t => `<span class="saved-tag-chip">${PS.esc(t)}<button type="button" class="saved-tag-del" data-rmtag="${PS.esc(t)}" title="移除标签" aria-label="移除标签">×</button></span>`).join('')}
+            <input type="text" id="savedTagInput" class="saved-tag-input" placeholder="+ 输入标签回车" maxlength="24" autocomplete="off">
+          </div>
+          ${suggestTags.length ? `<div class="row wrap" style="gap:5px;margin-top:6px;align-items:center">
+            <span class="sub" style="font-size:11px">快捷打标：</span>
+            ${suggestTags.map(t => `<button type="button" class="saved-tag-suggest" data-addtag="${PS.esc(t)}">+ ${PS.esc(t)}</button>`).join('')}
+          </div>` : ''}
+        </div>`;
       const descHtml = cur.desc
         ? `<div class="src-daily" style="margin:10px 0 14px"><div class="sub" style="font-size:11.5px;margin-bottom:4px">原视频简介</div><p class="m0">${PS.esc(cur.desc)}</p></div>`
         : '';
@@ -141,6 +165,12 @@
           </div>`
         : (cur.extractedAt ? `<div class="src-notice" style="margin-top:10px">本次提取未获取到公开热评（可能评论较少或已关闭评论）。</div>` : '');
 
+      const statusPill = cur.hidden
+        ? `<span class="pill" style="display:inline-flex">已本地移除${cur.hiddenAt ? ` · ${PS.esc(cur.hiddenAt)}` : ''} · 同步时自动跳过</span>`
+        : cur.status === 'topic'
+          ? `<span class="pill good" style="display:inline-flex">✓ 已入选题${cur.statusUpdatedAt ? ` · ${PS.esc(cur.statusUpdatedAt)}` : ''}</span>`
+          : `<span class="pill info" style="display:inline-flex">📥 待看</span>`;
+
       return `
         <div class="src-read-h">
           <h2>${PS.esc(cur.title)}${origLink(cur.url)}</h2>
@@ -148,10 +178,16 @@
             <span class="sub grow">${PS.esc(meta)}</span>
             ${extractBtn}
             ${cur.url ? `<a class="btn s" href="${PS.esc(cur.url)}" target="_blank" rel="noopener noreferrer">看原视频 ↗</a>` : ''}
-            <button class="btn primary s" type="button" id="addTopicBtn">+ 加入选题</button>
+            ${backInboxBtn}
+            <button class="btn primary s" type="button" id="addTopicBtn">${cur.status === 'topic' ? '+ 再建选题' : '+ 加入选题'}</button>
+            ${hideBtn}
           </div>
         </div>
-        ${cur.tag ? `<span class="pill ${tagCls}" style="margin-bottom:8px;display:inline-flex">${PS.esc(cur.tag)}</span>` : ''}
+        <div class="row wrap" style="gap:6px;margin-bottom:8px;align-items:center">
+          ${cur.tag ? `<span class="pill ${tagCls}" style="display:inline-flex">${PS.esc(cur.tag)}</span>` : ''}
+          ${statusPill}
+        </div>
+        ${tagsEditorHtml}
         ${statsHtml}
         ${coverHtml}
         ${descHtml}
@@ -204,7 +240,8 @@
       if (srcDay !== arg) { srcDay = arg; srcItemId = ''; }
     }
     if (srcTab === 'saved' && arg) {
-      if (savedDay !== arg) { savedDay = arg; savedSelKey = ''; }
+      if (arg !== 'all' && savedPeriod !== arg) { savedPeriod = arg; savedOffset = 0; savedSelKey = ''; }
+      savedDay = arg;
     }
     if (srcTab === 'bench') return PS.pages.feed();
     if (srcTab === 'materials') return PS.pages.materials(arg);
@@ -231,21 +268,36 @@
 
     let savedD = PS._savedDaily || null;
     if (srcTab === 'saved') {
-      const wantDay = savedDay || 'all';
+      const wantStatus = savedStatus || 'inbox';
       const wantSrc = savedSource || 'all';
-      const skey = `${wantDay}|${wantSrc}`;
+      const wantPeriod = savedPeriod || 'all';
+      const wantAuthor = savedAuthor || '';
+      const wantTag = savedTag || '';
+      const wantSort = savedSort || 'latest';
+      const wantQ = (savedQ || '').trim();
+      const wantOffset = Math.max(0, Number(savedOffset || 0));
+      const skey = [wantStatus, wantSrc, wantPeriod, wantAuthor, wantTag, wantSort, wantQ, wantOffset].join('|');
       if (savedCache.has(skey)) {
         savedD = savedCache.get(skey);
       } else {
         try {
           const qs = new URLSearchParams();
-          if (wantDay && wantDay !== 'all') qs.set('day', wantDay);
+          qs.set('status', wantStatus);
           if (wantSrc && wantSrc !== 'all') qs.set('source', wantSrc);
-          const r = await PS.api('GET', `/api/source/saved${qs.toString() ? `?${qs.toString()}` : ''}`);
+          if (wantPeriod && wantPeriod !== 'all') qs.set('period', wantPeriod);
+          if (wantAuthor) qs.set('author', wantAuthor);
+          if (wantTag) qs.set('tag', wantTag);
+          if (wantSort && wantSort !== 'latest') qs.set('sort', wantSort);
+          if (wantQ) qs.set('q', wantQ);
+          qs.set('offset', String(wantOffset));
+          qs.set('limit', String(SAVED_PAGE_SIZE));
+          const r = await PS.api('GET', `/api/source/saved?${qs.toString()}`);
           if (r) {
             savedD = r;
             savedCache.set(skey, r);
-            if (wantDay === 'all' && wantSrc === 'all') PS._savedDaily = r;
+            PS._savedDaily = PS._savedDaily
+              ? { ...PS._savedDaily, counts: r.counts, total: r.counts?.all ?? r.total, douyinMeta: r.douyinMeta || PS._savedDaily.douyinMeta }
+              : { ...r, total: r.counts?.all ?? r.total };
           }
         } catch (e) {}
       }
@@ -257,7 +309,7 @@
     }
 
     const newsCount = (PS._newsletterIssue?.total) || (iss?.total) || PS.S.sources.newsletter.length;
-    const savedCount = (PS._savedDaily?.total) ?? (savedD?.total) ?? PS.S.sources.saved.length;
+    const savedCount = (PS._savedDaily?.counts?.all) ?? (PS._savedDaily?.total) ?? (savedD?.counts?.all) ?? (savedD?.total) ?? PS.S.sources.saved.length;
     let body = '';
     let flatItems = [];
 
@@ -322,22 +374,81 @@
     } else if (srcTab === 'saved') {
       const cards = savedD?.cards || [];
       const items = savedD?.items || [];
-      const counts = savedD?.counts || { all: items.length, douyin_like: 0, douyin_favorite: 0, local: 0 };
+      const counts = savedD?.counts || { all: items.length, inbox: items.length, topic: 0, douyin_like: 0, douyin_favorite: 0, local: 0, hidden: 0 };
+      const authorsList = Array.isArray(savedD?.authors) ? savedD.authors : [];
+      const monthsList = Array.isArray(savedD?.months) ? savedD.months : [];
+      const tagsList = Array.isArray(savedD?.tags) ? savedD.tags : [];
+      const globalTagNames = tagsList.map(t => t.name);
+      const untaggedCount = Number(savedD?.untaggedCount || 0);
+      const totalMatched = Number(savedD?.total ?? items.length);
+      const curOffset = Number(savedD?.offset ?? savedOffset ?? 0);
+      const pageNow = Math.floor(curOffset / SAVED_PAGE_SIZE) + 1;
+      const pageTotal = Math.max(1, Math.ceil(totalMatched / SAVED_PAGE_SIZE));
+      const hasActiveFilter = Boolean((savedQ || '').trim() || savedSource !== 'all' || savedAuthor || savedTag || savedPeriod !== 'all' || savedSort !== 'latest');
       const dyMeta = savedD?.douyinMeta || {};
       const syncHint = dyMeta.lastSyncedAt
-        ? `上次同步：${dyMeta.lastSyncedAt}${dyMeta.nickname ? `（${dyMeta.nickname}）` : ''} · 喜欢 ${dyMeta.likesCount ?? counts.douyin_like} · 收藏 ${dyMeta.favoritesCount ?? counts.douyin_favorite}`
+        ? `上次同步：${dyMeta.lastSyncedAt}${dyMeta.nickname ? `（${dyMeta.nickname}）` : ''} · 喜欢 ${counts.douyin_like ?? 0} · 收藏 ${counts.douyin_favorite ?? 0}${counts.hidden ? ` · 已移除 ${counts.hidden}` : ''}`
         : '通过专用 Chrome 一键拉取当前登录抖音号的「喜欢」与「收藏」列表';
-      const toolbarHtml = `
-        <div class="row wrap" style="gap:8px;align-items:center;margin-top:-6px;margin-bottom:10px">
+
+      const statusBarHtml = `
+        <div class="row wrap" style="gap:8px;align-items:center;margin-top:-6px;margin-bottom:8px">
           <div class="seg">
-            <button type="button" class="${savedSource === 'all' ? 'on' : ''}" data-savsrc="all">全部 ${counts.all ?? items.length}</button>
-            <button type="button" class="${savedSource === 'douyin_like' ? 'on' : ''}" data-savsrc="douyin_like">❤️ 抖音喜欢 ${counts.douyin_like ?? 0}</button>
-            <button type="button" class="${savedSource === 'douyin_favorite' ? 'on' : ''}" data-savsrc="douyin_favorite">⭐ 抖音收藏 ${counts.douyin_favorite ?? 0}</button>
-            ${counts.local ? `<button type="button" class="${savedSource === 'local' ? 'on' : ''}" data-savsrc="local">📝 本地剪藏 ${counts.local}</button>` : ''}
+            <button type="button" class="${savedStatus === 'inbox' ? 'on' : ''}" data-savst="inbox">📥 待看 ${counts.inbox ?? 0}</button>
+            <button type="button" class="${savedStatus === 'topic' ? 'on' : ''}" data-savst="topic">✅ 已入选题 ${counts.topic ?? 0}</button>
+            <button type="button" class="${savedStatus === 'all' ? 'on' : ''}" data-savst="all">📚 全部 ${counts.all ?? 0}</button>
+            ${(counts.hidden || savedStatus === 'hidden') ? `<button type="button" class="${savedStatus === 'hidden' ? 'on' : ''}" data-savst="hidden">🗑️ 已移除 ${counts.hidden ?? 0}</button>` : ''}
           </div>
           <span class="sub grow" style="font-size:12px">${PS.esc(syncHint)}</span>
           <button class="btn primary s" type="button" id="syncDouyinSavedBtn">同步抖音喜欢 / 收藏</button>
         </div>`;
+
+      const monthOpts = monthsList.map(m => `<option value="${PS.esc(m.month)}" ${savedPeriod === m.month ? 'selected' : ''}>${PS.esc(m.month)} (${m.count})</option>`).join('');
+      const extraDayOpt = /^\d{4}-\d{2}-\d{2}$/.test(savedPeriod)
+        ? `<option value="${PS.esc(savedPeriod)}" selected>${PS.esc(savedPeriod)}</option>`
+        : '';
+
+      const filterBarHtml = `
+        <div class="saved-filter-bar">
+          <input type="search" id="savedSearch" class="saved-search-in" value="${PS.esc(savedQ)}" placeholder="搜标题 / 作者 / 简介 / 转写原文…" autocomplete="off">
+          <button class="btn s" type="button" id="savedSearchBtn">搜索</button>
+          <select id="savedSrcSel" aria-label="来源筛选">
+            <option value="all" ${savedSource === 'all' ? 'selected' : ''}>全部来源</option>
+            <option value="douyin_like" ${savedSource === 'douyin_like' ? 'selected' : ''}>❤️ 抖音喜欢 (${counts.douyin_like ?? 0})</option>
+            <option value="douyin_favorite" ${savedSource === 'douyin_favorite' ? 'selected' : ''}>⭐ 抖音收藏 (${counts.douyin_favorite ?? 0})</option>
+            ${counts.local ? `<option value="local" ${savedSource === 'local' ? 'selected' : ''}>📝 本地剪藏 (${counts.local})</option>` : ''}
+          </select>
+          <select id="savedAuthorSel" aria-label="作者筛选" style="max-width:155px">
+            <option value="">全部作者</option>
+            ${authorsList.map(a => `<option value="${PS.esc(a.name)}" ${savedAuthor === a.name ? 'selected' : ''}>${PS.esc(a.name)} (${a.count})</option>`).join('')}
+            ${savedAuthor && !authorsList.some(a => a.name === savedAuthor) ? `<option value="${PS.esc(savedAuthor)}" selected>${PS.esc(savedAuthor)}</option>` : ''}
+          </select>
+          <select id="savedPeriodSel" aria-label="时间筛选">
+            <option value="all" ${savedPeriod === 'all' ? 'selected' : ''}>全部时间</option>
+            <option value="7d" ${savedPeriod === '7d' ? 'selected' : ''}>近 7 天</option>
+            <option value="30d" ${savedPeriod === '30d' ? 'selected' : ''}>近 30 天</option>
+            ${monthOpts}
+            ${extraDayOpt}
+          </select>
+          <select id="savedSortSel" aria-label="排序方式">
+            <option value="latest" ${savedSort === 'latest' ? 'selected' : ''}>最新发布</option>
+            <option value="synced" ${savedSort === 'synced' ? 'selected' : ''}>最近同步</option>
+            <option value="likes" ${savedSort === 'likes' ? 'selected' : ''}>点赞最高</option>
+            <option value="comments" ${savedSort === 'comments' ? 'selected' : ''}>评论最多</option>
+            <option value="transcribed" ${savedSort === 'transcribed' ? 'selected' : ''}>已转写优先</option>
+          </select>
+          ${hasActiveFilter ? `<button class="btn ghost s" type="button" id="savedResetBtn">重置</button>` : ''}
+        </div>`;
+
+      const tagBarHtml = (tagsList.length || savedTag)
+        ? `<div class="saved-tag-bar">
+            <button type="button" class="saved-tag-pill ${!savedTag ? 'on' : ''}" data-savtag="">全部标签</button>
+            ${tagsList.map(t => `<button type="button" class="saved-tag-pill ${savedTag === t.name ? 'on' : ''}" data-savtag="${PS.esc(t.name)}"># ${PS.esc(t.name)} <span>${t.count}</span></button>`).join('')}
+            ${untaggedCount ? `<button type="button" class="saved-tag-pill ${savedTag === '__untagged__' ? 'on' : ''}" data-savtag="__untagged__">未打标 <span>${untaggedCount}</span></button>` : ''}
+            ${savedTag && savedTag !== '__untagged__' && !tagsList.some(t => t.name === savedTag) ? `<button type="button" class="saved-tag-pill on" data-savtag="${PS.esc(savedTag)}"># ${PS.esc(savedTag)} <span>0</span></button>` : ''}
+          </div>`
+        : '';
+
+      const toolbarHtml = statusBarHtml + filterBarHtml + tagBarHtml;
 
       if (cards.length || items.length) {
         const allKeys = [...cards.map(c => `c:${c.id}`), ...items.map((it, i) => `i:${i}`)];
@@ -359,15 +470,27 @@
         const itemRows = items.map((it, i) => {
           const key = `i:${i}`;
           const pillCls = it.source === 'douyin_favorite' ? 'accent' : it.source === 'douyin_like' ? 'hot' : '';
+          const dyStype = it.sourceType || (it.source === 'douyin_favorite' ? 'favorite' : 'like');
+          const rowActBtn = it.awemeId
+            ? (it.hidden
+              ? `<button class="src-row-act restore" type="button" data-dy-toggle="0" data-aweme="${PS.esc(it.awemeId)}" data-stype="${PS.esc(dyStype)}" data-idx="${i}" title="恢复到个人收藏">恢复</button>`
+              : `<button class="src-row-act remove" type="button" data-dy-toggle="1" data-aweme="${PS.esc(it.awemeId)}" data-stype="${PS.esc(dyStype)}" data-idx="${i}" title="从本地移除（下次同步不再拉回）">移除</button>`)
+            : '';
+          const rowTags = Array.isArray(it.tags) && it.tags.length
+            ? `<div class="saved-row-tags">${it.tags.slice(0, 4).map(t => `<span class="saved-mini-tag">#${PS.esc(t)}</span>`).join('')}${it.tags.length > 4 ? `<span class="saved-mini-tag">+${it.tags.length - 4}</span>` : ''}</div>`
+            : '';
           return `<div class="src-row ${savedSelKey === key ? 'on' : ''}" data-skey="${key}">
             <div class="src-meta">
               <span class="pill ${pillCls}" style="padding:1px 7px;font-size:11px">${PS.esc(it.tag || '收藏')}</span>
+              ${it.status === 'topic' && !it.hidden ? '<span class="pill good" style="padding:1px 6px;font-size:10.5px">已入选题</span>' : ''}
               ${it.hasTranscript ? '<span class="pill good" style="padding:1px 6px;font-size:10.5px">已转写</span>' : ''}
               ${it.commentsCount ? `<span class="pill info" style="padding:1px 6px;font-size:10.5px">热评 ${it.commentsCount}</span>` : ''}
               <span class="sub">${PS.esc([it.author, it.day || it.site].filter(Boolean).join(' · '))}</span>
+              ${rowActBtn}
             </div>
             <div><button class="src-t" type="button" data-skey="${key}">${PS.esc(it.title)}</button>${origLink(it.url)}</div>
             ${it.statLine ? `<p class="src-x" style="font-size:11.5px;opacity:.85">${PS.esc(it.statLine)}</p>` : (it.excerpt ? `<p class="src-x">${PS.esc(it.excerpt)}</p>` : '')}
+            ${rowTags}
           </div>`;
         }).join('');
 
@@ -378,38 +501,89 @@
             return card ? renderMoneyCardReader(card) : '<p class="sub">暂无内容</p>';
           }
           const idx = Number(savedSelKey.slice(2) || 0);
-          return renderNoteReader(items[idx] || items[0]);
+          return renderNoteReader(items[idx] || items[0], globalTagNames);
         };
 
-        const dayLabel = (!savedD.day || savedD.day === 'all') ? '全部日期' : cnMonthDay(savedD.day);
+        const stTitleMap = {
+          inbox: '待看收件箱',
+          topic: '已入选题',
+          all: '全部个人收藏',
+          hidden: '本地已移除（同步自动跳过）',
+        };
+        const listHeadSub = stTitleMap[savedStatus] || '个人收藏';
+        const pagerHtml = totalMatched > SAVED_PAGE_SIZE
+          ? `<div class="saved-pager">
+              <button class="btn s" type="button" id="savedPrevBtn" ${curOffset <= 0 ? 'disabled' : ''}>‹ 上一页</button>
+              <span class="sub" style="font-size:12px">第 ${pageNow} / ${pageTotal} 页（共 ${totalMatched} 条）</span>
+              <button class="btn s" type="button" id="savedNextBtn" ${!savedD?.hasMore ? 'disabled' : ''}>下一页 ›</button>
+            </div>`
+          : '';
         body = `
           ${toolbarHtml}
           <div class="src-split" id="srcSplit">
             <div class="card flush src-list" id="srcList">
               <div class="src-issue-h">
                 <div class="min0">
-                  <div class="sub" style="font-size:12px">${savedD.day === 'all' ? '全部已同步与收藏' : '按日期筛选'}</div>
-                  <b class="clip1" style="font-size:15px">${PS.esc(dayLabel)} · ${savedD.total} 条</b>
+                  <div class="sub" style="font-size:12px">${PS.esc(listHeadSub)}</div>
+                  <b class="clip1" style="font-size:15px">共 ${totalMatched} 条${pageTotal > 1 ? ` · 第 ${pageNow}/${pageTotal} 页` : ''}</b>
                 </div>
-                <select id="srcDay" aria-label="按日期筛选">
-                  <option value="all" ${(!savedD.day || savedD.day === 'all') ? 'selected' : ''}>全部日期</option>
-                  ${(savedD.days || []).map(d => `<option value="${PS.esc(d)}" ${d === savedD.day ? 'selected' : ''}>${PS.esc(d)}</option>`).join('')}
-                </select>
               </div>
               ${cards.length ? `<div class="src-group">Pete 商业机会卡 · ${cards.length} 张</div>${cardRows}` : ''}
-              ${items.length ? `<div class="src-day">收藏与喜欢列表 ${items.length} 条</div>${itemRows}` : ''}
+              ${items.length ? itemRows : ''}
+              ${pagerHtml}
             </div>
             <div class="card src-read" id="srcRead">${renderSavedCurrent()}</div>
           </div>`;
+      } else if (hasActiveFilter) {
+        body = `
+          ${toolbarHtml}
+          <section class="card stack" style="align-items:flex-start;padding:28px">
+            <h3 class="m0">没有匹配当前筛选条件的视频</h3>
+            <p class="sub m0">试试换个关键词、清空作者/时间/标签筛选，或切到「全部」视图看看。</p>
+            <div class="row wrap" style="gap:8px;margin-top:6px">
+              <button class="btn primary s" type="button" id="savedResetBtnEmpty">重置全部筛选</button>
+              ${savedStatus !== 'all' ? '<button class="btn s" type="button" data-savst="all">查看全部收藏</button>' : ''}
+            </div>
+          </section>`;
+      } else if (savedStatus === 'hidden') {
+        body = `
+          ${toolbarHtml}
+          <section class="card stack" style="align-items:flex-start;padding:28px">
+            <h3 class="m0">暂无本地移除的视频</h3>
+            <p class="sub m0">在「抖音喜欢 / 收藏」列表中点「移除」或详情页「本地移除」的视频会出现在这里，且下次同步会自动跳过，不会再被拉回。若误删可随时一键恢复。</p>
+            <div class="row wrap" style="gap:8px;margin-top:6px">
+              <button class="btn primary s" type="button" data-savst="inbox">返回待看</button>
+            </div>
+          </section>`;
+      } else if (savedStatus === 'inbox' && (counts.all ?? 0) > 0) {
+        body = `
+          ${toolbarHtml}
+          <section class="card stack" style="align-items:flex-start;padding:28px">
+            <h3 class="m0">🎉 待看收件箱已清空</h3>
+            <p class="sub m0">所有同步进来的视频都已处理完毕。你可以去「已入选题」或「全部」回顾，或点右上角同步新的抖音喜欢 / 收藏。</p>
+            <div class="row wrap" style="gap:8px;margin-top:6px">
+              <button class="btn primary s" type="button" data-savst="topic">查看已入选题 (${counts.topic ?? 0})</button>
+              <button class="btn s" type="button" data-savst="all">查看全部 (${counts.all ?? 0})</button>
+            </div>
+          </section>`;
+      } else if (savedStatus === 'topic') {
+        body = `
+          ${toolbarHtml}
+          <section class="card stack" style="align-items:flex-start;padding:28px">
+            <h3 class="m0">还没有已入选题的视频</h3>
+            <p class="sub m0">在「待看」里浏览视频并点「+ 加入选题」，会自动归入这里，保持收件箱清爽。</p>
+            <div class="row wrap" style="gap:8px;margin-top:6px">
+              <button class="btn primary s" type="button" data-savst="inbox">去待看收件箱 (${counts.inbox ?? 0})</button>
+            </div>
+          </section>`;
       } else {
         body = `
           ${toolbarHtml}
           <section class="card stack" style="align-items:flex-start;padding:28px">
-            <h3 class="m0">当前筛选下还没有收藏或喜欢的视频</h3>
-            <p class="sub m0">点右上角「同步抖音喜欢 / 收藏」，会通过专用 Chrome 自动拉取你抖音账号的「喜欢」和「收藏」视频列表，方便直接浏览文案、互动数据并一键加入选题池。</p>
+            <h3 class="m0">当前还没有收藏或喜欢的视频</h3>
+            <p class="sub m0">点右上角「同步抖音喜欢 / 收藏」，会通过专用 Chrome 自动拉取你抖音账号的「喜欢」和「收藏」视频列表，方便搜索、打标并一键加入选题池。</p>
             <div class="row wrap" style="gap:8px;margin-top:6px">
               <button class="btn primary s" type="button" id="syncDouyinSavedBtnEmpty">立即同步抖音喜欢 / 收藏</button>
-              ${savedSource !== 'all' ? '<button class="btn s" type="button" data-savsrc="all">查看全部来源</button>' : ''}
               <a class="btn s" href="#settings">或去配置 Obsidian 剪藏目录 ›</a>
             </div>
           </section>`;
@@ -481,7 +655,7 @@
       ${body}
     `);
 
-    const bindAddTopic = getItem => {
+    const bindAddTopic = (getItem, onAdded) => {
       main.querySelector('#addTopicBtn')?.addEventListener('click', async () => {
         const it = getItem();
         if (!it) return;
@@ -493,13 +667,20 @@
         else if (it.body) parts.push(it.body);
         const fullBody = parts.join('\n\n').slice(0, 12000);
         const ref = it.group ? `AI 日报 · ${it.group}` : it.verdict ? `搞钱日报 · ${it.verdict}` : (it.tag || '信源');
+        let created = null;
         try {
-          const created = await PS.api('POST', '/api/topics', { title: it.title, source_ref: ref, body: fullBody });
+          created = await PS.api('POST', '/api/topics', { title: it.title, source_ref: ref, body: fullBody });
           PS.S.topics.unshift(created);
         } catch {
           PS.S.topics.unshift({ id: Date.now(), title: it.title, stage: '写', score: 14, updated: '刚刚', trash: false });
         }
         PS.save();
+        if (typeof onAdded === 'function') {
+          try {
+            const handled = await onAdded(it, created);
+            if (handled) return;
+          } catch (_) {}
+        }
         PS.toast('已加入「选题池」（已写入本地 SQLite）', 'good');
       });
     };
@@ -561,6 +742,25 @@
         bindAddTopic(() => currentDetail);
       }
     } else if (srcTab === 'saved') {
+      const refreshSaved = () => PS.pages.source('saved');
+      const syncSavedMeta = sd => {
+        if (!sd) return;
+        PS._savedDaily = PS._savedDaily
+          ? { ...PS._savedDaily, counts: sd.counts, total: sd.counts?.all ?? sd.total, douyinMeta: sd.douyinMeta || PS._savedDaily.douyinMeta }
+          : { ...sd, total: sd.counts?.all ?? sd.total };
+      };
+      const resetAllFilters = () => {
+        savedQ = '';
+        savedSource = 'all';
+        savedAuthor = '';
+        savedTag = '';
+        savedPeriod = 'all';
+        savedSort = 'latest';
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      };
+
       const bindSyncBtn = btn => {
         if (!btn) return;
         btn.addEventListener('click', async () => {
@@ -570,15 +770,19 @@
           try {
             const r = await PS.api('POST', '/api/source/saved/sync-douyin');
             savedCache.clear();
-            if (r.savedDaily) {
-              PS._savedDaily = r.savedDaily;
-              savedCache.set('all|all', r.savedDaily);
-            }
-            savedDay = 'all';
+            if (r.savedDaily) syncSavedMeta(r.savedDaily);
+            savedStatus = 'inbox';
             savedSource = 'all';
+            savedPeriod = 'all';
+            savedAuthor = '';
+            savedTag = '';
+            savedQ = '';
+            savedSort = 'latest';
+            savedOffset = 0;
             savedSelKey = '';
-            PS.toast(`同步完成：抖音喜欢 ${r.likesCount} 条 · 收藏 ${r.favoritesCount} 条（新增 ${r.newCount} 条）`, 'good');
-            PS.pages.source('saved', 'all');
+            const skipNote = r.skippedHidden ? `，已跳过 ${r.skippedHidden} 条本地移除` : '';
+            PS.toast(`同步完成：抖音喜欢 ${r.likesCount} 条 · 收藏 ${r.favoritesCount} 条（新增 ${r.newCount} 条${skipNote}）`, 'good');
+            refreshSaved();
           } catch (e) {
             PS.toast(e?.message || '同步失败，请确认专用 Chrome 已登录抖音网页版', 'bad');
             btn.disabled = false;
@@ -589,25 +793,249 @@
       bindSyncBtn(main.querySelector('#syncDouyinSavedBtn'));
       bindSyncBtn(main.querySelector('#syncDouyinSavedBtnEmpty'));
 
-      main.querySelectorAll('[data-savsrc]').forEach(b => {
+      main.querySelectorAll('[data-savst]').forEach(b => {
         b.addEventListener('click', () => {
-          savedSource = b.dataset.savsrc || 'all';
+          const nextSt = b.dataset.savst || 'inbox';
+          if (nextSt === 'hidden' || savedStatus === 'hidden') {
+            savedPeriod = 'all';
+            savedAuthor = '';
+            savedTag = '';
+          }
+          savedStatus = nextSt;
+          savedOffset = 0;
           savedSelKey = '';
-          PS.pages.source('saved', savedDay || 'all');
+          refreshSaved();
         });
+      });
+
+      const searchIn = main.querySelector('#savedSearch');
+      const runSearch = () => {
+        const nextQ = (searchIn?.value || '').trim();
+        if (nextQ === savedQ && savedOffset === 0) return;
+        savedQ = nextQ;
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      };
+      searchIn?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); runSearch(); }
+      });
+      searchIn?.addEventListener('search', () => {
+        if (!(searchIn.value || '').trim() && savedQ) runSearch();
+      });
+      main.querySelector('#savedSearchBtn')?.addEventListener('click', runSearch);
+      main.querySelector('#savedSrcSel')?.addEventListener('change', e => {
+        savedSource = e.target.value || 'all';
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      });
+      main.querySelector('#savedAuthorSel')?.addEventListener('change', e => {
+        savedAuthor = e.target.value || '';
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      });
+      main.querySelector('#savedPeriodSel')?.addEventListener('change', e => {
+        savedPeriod = e.target.value || 'all';
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      });
+      main.querySelector('#savedSortSel')?.addEventListener('change', e => {
+        savedSort = e.target.value || 'latest';
+        savedOffset = 0;
+        savedSelKey = '';
+        refreshSaved();
+      });
+      main.querySelectorAll('[data-savtag]').forEach(b => {
+        b.addEventListener('click', () => {
+          const t = b.dataset.savtag || '';
+          savedTag = (t && t === savedTag) ? '' : t;
+          savedOffset = 0;
+          savedSelKey = '';
+          refreshSaved();
+        });
+      });
+      main.querySelector('#savedResetBtn')?.addEventListener('click', resetAllFilters);
+      main.querySelector('#savedResetBtnEmpty')?.addEventListener('click', resetAllFilters);
+      main.querySelector('#savedPrevBtn')?.addEventListener('click', () => {
+        savedOffset = Math.max(0, Number(savedD?.offset ?? savedOffset) - SAVED_PAGE_SIZE);
+        savedSelKey = '';
+        window.scrollTo({ top: 0 });
+        refreshSaved();
+      });
+      main.querySelector('#savedNextBtn')?.addEventListener('click', () => {
+        if (!savedD?.hasMore) return;
+        savedOffset = Number(savedD?.offset ?? savedOffset) + SAVED_PAGE_SIZE;
+        savedSelKey = '';
+        window.scrollTo({ top: 0 });
+        refreshSaved();
       });
 
       const readBox = main.querySelector('#srcRead');
       const listBox = main.querySelector('#srcList');
       const cards = savedD?.cards || [];
       const items = savedD?.items || [];
+      const globalTagNames = (Array.isArray(savedD?.tags) ? savedD.tags : []).map(t => t.name);
       if (readBox && listBox && (cards.length || items.length)) {
         const curObj = () => savedSelKey.startsWith('c:')
           ? cards.find(c => c.id === savedSelKey.slice(2))
           : items[Number(savedSelKey.slice(2) || 0)];
 
+        const adjustSelAfterRemoval = rowIdx => {
+          const curIdx = savedSelKey.startsWith('i:') ? Number(savedSelKey.slice(2)) : -1;
+          if (typeof rowIdx === 'number' && rowIdx >= 0) {
+            if (items.length <= 1) savedSelKey = '';
+            else if (curIdx === rowIdx) savedSelKey = `i:${Math.min(rowIdx, items.length - 2)}`;
+            else if (curIdx > rowIdx) savedSelKey = `i:${curIdx - 1}`;
+          }
+          if (items.length <= 1 && savedOffset > 0) {
+            savedOffset = Math.max(0, savedOffset - SAVED_PAGE_SIZE);
+          }
+        };
+
+        const toggleDouyinHidden = async (awemeId, sourceType, hide, rowIdx) => {
+          const r = await PS.api('POST', '/api/source/saved/douyin-hidden', {
+            aweme_id: awemeId,
+            source_type: sourceType || 'like',
+            hidden: Boolean(hide),
+          });
+          adjustSelAfterRemoval(rowIdx);
+          savedCache.clear();
+          if (r.savedDaily) syncSavedMeta(r.savedDaily);
+          else PS._savedDaily = null;
+          PS.toast(hide ? '已从本地移除（下次同步不会再拉回，可在「已移除」中恢复）' : '已恢复到个人收藏列表', 'good');
+          refreshSaved();
+        };
+
+        const updateDouyinStatus = async (obj, nextStatus, topicId, rowIdx) => {
+          const r = await PS.api('POST', '/api/source/saved/douyin-status', {
+            aweme_id: obj.awemeId,
+            source_type: obj.sourceType || (obj.source === 'douyin_favorite' ? 'favorite' : 'like'),
+            status: nextStatus,
+            topic_id: topicId || 0,
+          });
+          obj.status = r.status || nextStatus;
+          obj.topicId = r.topicId || 0;
+          obj.statusUpdatedAt = r.statusUpdatedAt || '';
+          if ((savedStatus === 'inbox' && nextStatus === 'topic') || (savedStatus === 'topic' && nextStatus === 'inbox')) {
+            adjustSelAfterRemoval(rowIdx);
+          }
+          savedCache.clear();
+          if (r.savedDaily) syncSavedMeta(r.savedDaily);
+          else PS._savedDaily = null;
+          return r;
+        };
+
+        const updateDouyinTags = async (obj, nextTags) => {
+          const r = await PS.api('POST', '/api/source/saved/douyin-tags', {
+            aweme_id: obj.awemeId,
+            source_type: obj.sourceType || (obj.source === 'douyin_favorite' ? 'favorite' : 'like'),
+            tags: nextTags,
+          });
+          obj.tags = Array.isArray(r.tags) ? r.tags : nextTags;
+          savedCache.clear();
+          if (r.savedDaily) syncSavedMeta(r.savedDaily);
+          else PS._savedDaily = null;
+          refreshSaved();
+        };
+
         const bindReaderActs = () => {
-          bindAddTopic(curObj);
+          bindAddTopic(curObj, async (it, created) => {
+            if (!it?.awemeId) return false;
+            const rowIdx = savedSelKey.startsWith('i:') ? Number(savedSelKey.slice(2)) : -1;
+            const wasInbox = it.status !== 'topic';
+            await updateDouyinStatus(it, 'topic', created?.id || 0, rowIdx);
+            PS.toast(wasInbox ? '已加入「选题池」并移入「已入选题」' : '已再建选题并同步至「选题池」', 'good');
+            refreshSaved();
+            return true;
+          });
+          readBox.querySelector('#toggleStatusDouyinBtn')?.addEventListener('click', async e => {
+            const btn = e.currentTarget;
+            const obj = curObj();
+            if (!obj?.awemeId) return;
+            const rowIdx = savedSelKey.startsWith('i:') ? Number(savedSelKey.slice(2)) : -1;
+            const nextSt = btn.dataset.nextSt || 'inbox';
+            btn.disabled = true;
+            try {
+              await updateDouyinStatus(obj, nextSt, 0, rowIdx);
+              PS.toast(nextSt === 'inbox' ? '已移回「待看」收件箱' : '已标记为「已入选题」', 'good');
+              refreshSaved();
+            } catch (err) {
+              PS.toast(err?.message || '更新状态失败', 'bad');
+              btn.disabled = false;
+            }
+          });
+          const tagInput = readBox.querySelector('#savedTagInput');
+          tagInput?.addEventListener('keydown', async e => {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            const obj = curObj();
+            if (!obj?.awemeId) return;
+            const rawParts = (tagInput.value || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+            if (!rawParts.length) return;
+            const nextTags = Array.from(new Set([...(obj.tags || []), ...rawParts])).slice(0, 12);
+            tagInput.disabled = true;
+            try {
+              await updateDouyinTags(obj, nextTags);
+              PS.toast('已更新标签', 'good');
+            } catch (err) {
+              PS.toast(err?.message || '保存标签失败', 'bad');
+              tagInput.disabled = false;
+            }
+          });
+          readBox.querySelectorAll('[data-addtag]').forEach(b => {
+            b.addEventListener('click', async () => {
+              const obj = curObj();
+              const t = b.dataset.addtag || '';
+              if (!obj?.awemeId || !t) return;
+              const nextTags = Array.from(new Set([...(obj.tags || []), t])).slice(0, 12);
+              b.disabled = true;
+              try {
+                await updateDouyinTags(obj, nextTags);
+              } catch (err) {
+                PS.toast(err?.message || '添加标签失败', 'bad');
+                b.disabled = false;
+              }
+            });
+          });
+          readBox.querySelectorAll('[data-rmtag]').forEach(b => {
+            b.addEventListener('click', async () => {
+              const obj = curObj();
+              const t = b.dataset.rmtag || '';
+              if (!obj?.awemeId || !t) return;
+              const nextTags = (obj.tags || []).filter(x => x !== t);
+              b.disabled = true;
+              try {
+                await updateDouyinTags(obj, nextTags);
+              } catch (err) {
+                PS.toast(err?.message || '移除标签失败', 'bad');
+                b.disabled = false;
+              }
+            });
+          });
+          readBox.querySelector('#toggleHideDouyinBtn')?.addEventListener('click', async e => {
+            const btn = e.currentTarget;
+            const obj = curObj();
+            if (!obj || !obj.awemeId) return;
+            const hide = btn.dataset.hide === '1';
+            const rowIdx = savedSelKey.startsWith('i:') ? Number(savedSelKey.slice(2)) : -1;
+            const origTxt = btn.textContent;
+            btn.disabled = true;
+            try {
+              await toggleDouyinHidden(
+                obj.awemeId,
+                obj.sourceType || (obj.source === 'douyin_favorite' ? 'favorite' : 'like'),
+                hide,
+                rowIdx,
+              );
+            } catch (err) {
+              PS.toast(err?.message || (hide ? '移除失败' : '恢复失败'), 'bad');
+              btn.disabled = false;
+              btn.textContent = origTxt;
+            }
+          });
           readBox.querySelector('#copyTranscriptBtn')?.addEventListener('click', () => {
             const obj = curObj();
             if (obj?.transcript) {
@@ -636,8 +1064,7 @@
                 }
               }
               savedCache.clear();
-              PS._savedDaily = null;
-              readBox.innerHTML = renderNoteReader(curObj());
+              readBox.innerHTML = renderNoteReader(curObj(), globalTagNames);
               bindReaderActs();
               PS.toast(`提取完成：转写 ${r.transcriptLen || 0} 字 · 精选热评 ${r.commentsCount || 0} 条`, 'good');
             } catch (err) {
@@ -658,7 +1085,24 @@
           });
         };
 
-        listBox.addEventListener('click', e => {
+        listBox.addEventListener('click', async e => {
+          const actBtn = e.target.closest('[data-dy-toggle]');
+          if (actBtn) {
+            e.stopPropagation();
+            const hide = actBtn.dataset.dyToggle === '1';
+            const awemeId = actBtn.dataset.aweme || '';
+            const stype = actBtn.dataset.stype || 'like';
+            const rowIdx = Number(actBtn.dataset.idx);
+            if (!awemeId) return;
+            actBtn.disabled = true;
+            try {
+              await toggleDouyinHidden(awemeId, stype, hide, Number.isFinite(rowIdx) ? rowIdx : -1);
+            } catch (err) {
+              PS.toast(err?.message || (hide ? '移除失败' : '恢复失败'), 'bad');
+              actBtn.disabled = false;
+            }
+            return;
+          }
           if (e.target.closest('[data-ext]')) return;
           const row = e.target.closest('[data-skey]');
           if (!row) return;
@@ -666,14 +1110,9 @@
           listBox.querySelectorAll('.src-row.on').forEach(el => el.classList.remove('on'));
           row.classList.add('on');
           const obj = curObj();
-          readBox.innerHTML = savedSelKey.startsWith('c:') ? renderMoneyCardReader(obj) : renderNoteReader(obj);
+          readBox.innerHTML = savedSelKey.startsWith('c:') ? renderMoneyCardReader(obj) : renderNoteReader(obj, globalTagNames);
           readBox.scrollTop = 0;
           bindReaderActs();
-        });
-        main.querySelector('#srcDay')?.addEventListener('change', e => {
-          savedDay = e.target.value;
-          savedSelKey = '';
-          PS.pages.source('saved', savedDay);
         });
         bindReaderActs();
       }

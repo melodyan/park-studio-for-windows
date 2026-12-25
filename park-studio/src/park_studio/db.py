@@ -326,6 +326,12 @@ CREATE TABLE IF NOT EXISTS douyin_saved_items (
     transcript TEXT NOT NULL DEFAULT '',
     comments_json TEXT NOT NULL DEFAULT '[]',
     extracted_at TEXT NOT NULL DEFAULT '',
+    hidden INTEGER NOT NULL DEFAULT 0,
+    hidden_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'inbox',
+    topic_id INTEGER NOT NULL DEFAULT 0,
+    status_updated_at TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE(aweme_id, source_type)
 );
 
@@ -387,6 +393,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE benchmark_accounts ADD COLUMN followers INTEGER NOT NULL DEFAULT 0")
         if "last_synced_iso" not in cols:
             conn.execute("ALTER TABLE benchmark_accounts ADD COLUMN last_synced_iso TEXT NOT NULL DEFAULT ''")
+    dy_cols = {r[1] for r in conn.execute("PRAGMA table_info(douyin_saved_items)").fetchall()}
+    if dy_cols:
+        if "hidden" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        if "hidden_at" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN hidden_at TEXT NOT NULL DEFAULT ''")
+        if "status" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN status TEXT NOT NULL DEFAULT 'inbox'")
+        if "topic_id" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN topic_id INTEGER NOT NULL DEFAULT 0")
+        if "status_updated_at" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN status_updated_at TEXT NOT NULL DEFAULT ''")
+        if "tags_json" not in dy_cols:
+            conn.execute("ALTER TABLE douyin_saved_items ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def init_db(conn: sqlite3.Connection) -> None:

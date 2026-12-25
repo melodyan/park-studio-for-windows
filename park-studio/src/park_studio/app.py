@@ -1426,9 +1426,33 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
 
     # ---------- 搞钱日报（Pete 卡 + 收藏 + 抖音喜欢/收藏） & 开发日报（本地 Git 变更） ----------
     @app.get("/api/source/saved")
-    def get_saved_daily_api(day: str | None = None, source: str | None = None) -> dict[str, Any]:
+    def get_saved_daily_api(
+        day: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+        q: str | None = None,
+        author: str | None = None,
+        tag: str | None = None,
+        period: str | None = None,
+        sort: str | None = None,
+        offset: int = 0,
+        limit: int = 30,
+    ) -> dict[str, Any]:
         cfg = config.load_config()
-        return dailies.get_saved_daily(day, conn=conn, cfg=cfg, source=source)
+        return dailies.get_saved_daily(
+            day,
+            conn=conn,
+            cfg=cfg,
+            source=source,
+            status=status,
+            q=q,
+            author=author,
+            tag=tag,
+            period=period,
+            sort=sort,
+            offset=offset,
+            limit=limit,
+        )
 
     @app.post("/api/source/saved/sync-douyin")
     async def sync_douyin_saved_api(max_likes: int = 60, max_favorites: int = 60) -> dict[str, Any]:
@@ -1461,6 +1485,55 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         )
         if not res.get("ok"):
             raise HTTPException(400, res.get("error") or "提取原文与评论失败")
+        return res
+
+    @app.post("/api/source/saved/douyin-hidden")
+    def set_douyin_saved_hidden_api(payload: dict[str, Any]) -> dict[str, Any]:
+        aweme_id = str(payload.get("aweme_id") or payload.get("awemeId") or "").strip()
+        source_type = str(payload.get("source_type") or payload.get("sourceType") or "like").strip()
+        hidden = bool(payload.get("hidden", True))
+        if not aweme_id:
+            raise HTTPException(400, "缺少 aweme_id")
+        cfg = config.load_config()
+        res = dailies.set_douyin_saved_hidden(conn, aweme_id, source_type=source_type, hidden=hidden)
+        if not res.get("ok"):
+            raise HTTPException(404, res.get("error") or "未找到对应视频记录")
+        res["savedDaily"] = dailies.get_saved_daily("all", conn=conn, cfg=cfg)
+        return res
+
+    @app.post("/api/source/saved/douyin-status")
+    def set_douyin_saved_status_api(payload: dict[str, Any]) -> dict[str, Any]:
+        aweme_id = str(payload.get("aweme_id") or payload.get("awemeId") or "").strip()
+        source_type = str(payload.get("source_type") or payload.get("sourceType") or "like").strip()
+        status = str(payload.get("status") or "inbox").strip()
+        topic_id = int(payload.get("topic_id") or payload.get("topicId") or 0)
+        if not aweme_id:
+            raise HTTPException(400, "缺少 aweme_id")
+        if status not in ("inbox", "topic"):
+            raise HTTPException(400, "无效状态，仅支持 inbox / topic")
+        cfg = config.load_config()
+        res = dailies.set_douyin_saved_status(
+            conn, aweme_id, source_type=source_type, status=status, topic_id=topic_id
+        )
+        if not res.get("ok"):
+            raise HTTPException(404, res.get("error") or "未找到对应视频记录")
+        res["savedDaily"] = dailies.get_saved_daily("all", conn=conn, cfg=cfg)
+        return res
+
+    @app.post("/api/source/saved/douyin-tags")
+    def set_douyin_saved_tags_api(payload: dict[str, Any]) -> dict[str, Any]:
+        aweme_id = str(payload.get("aweme_id") or payload.get("awemeId") or "").strip()
+        source_type = str(payload.get("source_type") or payload.get("sourceType") or "like").strip()
+        tags = payload.get("tags")
+        if not aweme_id:
+            raise HTTPException(400, "缺少 aweme_id")
+        if not isinstance(tags, list):
+            raise HTTPException(400, "tags 必须为字符串数组")
+        cfg = config.load_config()
+        res = dailies.set_douyin_saved_tags(conn, aweme_id, source_type=source_type, tags=tags)
+        if not res.get("ok"):
+            raise HTTPException(404, res.get("error") or "未找到对应视频记录")
+        res["savedDaily"] = dailies.get_saved_daily("all", conn=conn, cfg=cfg)
         return res
 
     @app.post("/api/source/moneycard-state")
@@ -2717,6 +2790,18 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
     @app.post("/api/review/episodes/reset-overrides")
     def api_review_episodes_reset() -> dict[str, Any]:
         res = metrics.reset_episode_merges(conn)
+        return {**res, "analytics": metrics.build_analytics(conn), "daemonLogs": _recent_logs()}
+
+    @app.post("/api/review/works/mute")
+    def api_review_works_mute(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_keys = payload.get("work_keys") or payload.get("workKeys") or []
+        if isinstance(raw_keys, str):
+            raw_keys = [raw_keys]
+        muted = bool(payload.get("muted", True))
+        try:
+            res = metrics.set_muted_works(conn, list(raw_keys), muted)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {**res, "analytics": metrics.build_analytics(conn), "daemonLogs": _recent_logs()}
 
     @app.put("/api/positioning")

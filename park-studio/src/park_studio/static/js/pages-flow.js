@@ -1511,7 +1511,7 @@
       if (t && PS.S.cutProject) {
         const titleChanged = (PS.S.cutProject.title || '').trim() !== (t.title || '').trim();
         if (PS.S.cutProject.id) {
-          const updated = await PS.api('PATCH', `/api/cut/${PS.S.cutProject.id}`, titleChanged ? { title: t.title, reset_media: true } : { title: t.title }).catch(() => null);
+          const updated = await PS.api('PATCH', `/api/cut/${PS.S.cutProject.id}`, titleChanged ? { topic_id: t.id, title: t.title, mode: 'agent', reset_media: true } : { topic_id: t.id, title: t.title }).catch(() => null);
           if (updated) PS.S.cutProject = { ...PS.S.cutProject, ...updated };
         }
         if (titleChanged) {
@@ -1800,7 +1800,7 @@
       }
       if (PS.S.cutProject && sc.title) {
         const titleChanged = (PS.S.cutProject.title || '').trim() !== sc.title.trim();
-        const patch = titleChanged ? { title: sc.title, reset_media: true } : { title: sc.title };
+        const patch = titleChanged ? { topic_id: PS.S.activeTopicId || null, title: sc.title, mode: 'agent', reset_media: true } : { topic_id: PS.S.activeTopicId || null, title: sc.title };
         if (PS.S.cutProject.id) {
           const updated = await PS.api('PATCH', `/api/cut/${PS.S.cutProject.id}`, patch).catch(() => null);
           if (updated) PS.S.cutProject = { ...PS.S.cutProject, ...updated };
@@ -1873,13 +1873,43 @@
     };
   };
 
-  // ==================== 剪辑工作台：双模式（一键粗剪 xuanti-cut + 高级动效 park-video-v2）+ 后台实时任务日志 ====================
+  // ==================== 剪辑工作台：三模式（Agent 全权剪辑 + 一键粗剪 + 高级动效）+ 实时任务日志与自动回流 ====================
   let cutStep = 'import'; // import | plan | render
   let cutActiveJob = null;
   let cutPollTimer = null;
+  let agentWatchTimer = null;
+  let agentDraftOverride = null; // 用户在审核框手动微调过的提示词（按 video_path 缓存）
+  let agentDraftKey = '';
+
+  const DEFAULT_AGENT_CUT_TPL = '{{video_path}}    这是我的视频地址  我想让你帮我剪一下这个视频  体现出你的审美  这个视频全权交给你做剪辑   不要调用任何skill   完全用你自己的能力   你的审美  你的想法   音效  音乐啊  也由你来制作   剪辑完毕后  请你出一份详细的剪辑文档  把你这次的剪辑手法，整体风格，素材贴片，花字摆放的位置，还有动画是怎么添加的、音乐是怎么选择的，帮我整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个风格出来';
+
+  function fillCutPromptTemplate(tpl, vars) {
+    let out = String(tpl || '').trim() || DEFAULT_AGENT_CUT_TPL;
+    const vp = String(vars.video_path || '').trim();
+    const hasVpPh = /\{\{video_path\}\}|\$\{video_path\}|\$\{此处填入视频文件的具体文件路径\}/.test(out);
+    const map = {
+      '{{video_path}}': vp || '${此处填入视频文件的具体文件路径}',
+      '${video_path}': vp || '${此处填入视频文件的具体文件路径}',
+      '${此处填入视频文件的具体文件路径}': vp || '${此处填入视频文件的具体文件路径}',
+      '{{title}}': String(vars.title || '').trim(),
+      '${title}': String(vars.title || '').trim(),
+      '{{script_path}}': String(vars.script_path || '').trim(),
+      '${script_path}': String(vars.script_path || '').trim(),
+      '{{output_path}}': String(vars.output_path || '').trim(),
+      '${output_path}': String(vars.output_path || '').trim(),
+      '{{doc_path}}': String(vars.doc_path || '').trim(),
+      '${doc_path}': String(vars.doc_path || '').trim(),
+    };
+    Object.entries(map).forEach(([k, v]) => { out = out.split(k).join(v); });
+    if (vp && !hasVpPh && !out.includes(vp)) out = `${vp}\n\n${out}`;
+    return out;
+  }
 
   function stopCutPoll() {
     if (cutPollTimer) { clearInterval(cutPollTimer); cutPollTimer = null; }
+  }
+  function stopAgentWatch() {
+    if (agentWatchTimer) { clearInterval(agentWatchTimer); agentWatchTimer = null; }
   }
 
   PS.pages['cut-todo'] = function () {
@@ -1898,7 +1928,7 @@
       if (t && PS.S.cutProject) {
         const titleChanged = (PS.S.cutProject.title || '').trim() !== (t.title || '').trim();
         if (PS.S.cutProject.id) {
-          const updated = await PS.api('PATCH', `/api/cut/${PS.S.cutProject.id}`, titleChanged ? { title: t.title, reset_media: true } : { title: t.title }).catch(() => null);
+          const updated = await PS.api('PATCH', `/api/cut/${PS.S.cutProject.id}`, titleChanged ? { topic_id: t.id, title: t.title, mode: 'agent', reset_media: true } : { topic_id: t.id, title: t.title }).catch(() => null);
           if (updated) PS.S.cutProject = { ...PS.S.cutProject, ...updated };
         }
         if (titleChanged) {
@@ -1929,17 +1959,36 @@
     if (!sub && !cp.sourceFile && !(cp.lines || []).length && cutStep !== 'import') {
       cutStep = 'import';
     }
-    const mode = cp.mode || 'rough';
+    const mode = cp.mode || 'agent';
     const dropIdx = Array.isArray(cp.dropIdx) ? cp.dropIdx : [];
     const hookIdx = Array.isArray(cp.hookIdx) ? cp.hookIdx : [];
     const pauseS = Number(cp.pauseS || 0.8);
     const env = PS.S.cutEnv || {};
-    const matchedTopic = (PS.S.topics || []).find(t => !t.trash && ((t.title || '').trim() === (cp.title || '').trim() || t.id === PS.S.activeTopicId));
+    const orcaInfo = env.orca || { installed: false, agents: [] };
+    const matchedTopic = (PS.S.topics || []).find(t => !t.trash && ((cp.topic_id && t.id === cp.topic_id) || (t.title || '').trim() === (cp.title || '').trim() || t.id === PS.S.activeTopicId));
     const scriptBody = (matchedTopic?.body || PS.S.script?.body || '').trim();
     const scriptChars = scriptBody.replace(/\s/g, '').length;
     const cutAg = PS.S.settings.cutAgentBackend && PS.S.settings.cutAgentBackend !== 'inherit'
       ? `${PS.S.settings.cutAgentBackend}${PS.S.settings.cutAgentModel ? ' / ' + PS.S.settings.cutAgentModel : ''}`
       : `跟随全局 (${PS.S.settings.aiBackend || 'gemini'})`;
+    const presets = Array.isArray(PS.S.settings.cutAgentPromptPresets) ? PS.S.settings.cutAgentPromptPresets : [];
+    const defaultTpl = (PS.S.settings.cutAgentPromptTemplate || '').trim() || DEFAULT_AGENT_CUT_TPL;
+    const curKey = `${cp.id || 1}::${cp.sourceFile || ''}::${cp.title || ''}`;
+    if (agentDraftKey !== curKey) {
+      agentDraftKey = curKey;
+      agentDraftOverride = null;
+    }
+    const autoFilledPrompt = agentDraftOverride !== null
+      ? agentDraftOverride
+      : fillCutPromptTemplate(defaultTpl, {
+        video_path: cp.sourceFile || '',
+        title: cp.title || '',
+        output_path: cp.agentOutputTarget || '',
+        doc_path: cp.agentDocTarget || '',
+      });
+    const defaultDispatch = (PS.S.settings.cutAgentDispatchMode || 'orca') === 'orca' && orcaInfo.installed ? 'orca' : 'cli';
+    const defaultOrcaAgent = PS.S.settings.cutAgentOrcaAgent || (orcaInfo.agents?.[0]?.id || 'antigravity');
+    const agentStatus = cp.agentStatus || (cp.outputPath ? 'done' : 'idle');
 
     const jobBoxHtml = cutActiveJob ? `
       <div class="card stack tight" id="cutJobBox" style="border-color:${cutActiveJob.state === 'failed' ? 'var(--hot)' : cutActiveJob.state === 'done' ? 'var(--good)' : 'var(--accent)'}">
@@ -1964,7 +2013,177 @@
       </div>` : '';
 
     let body = '';
-    if (cutStep === 'import') {
+    if (mode === 'agent') {
+      const readyProjs = (PS.S.projects?.projects || []).filter(p => p.videoPath).slice(0, 6);
+      const hasSource = Boolean(cp.sourceFile && (cp.sourceFile.includes('/') || cp.sourceFile.includes('\\') || cp.sourceFile.startsWith('~')));
+      const hasDoneOutput = Boolean(cp.outputPath);
+      const isWaiting = agentStatus === 'running' || agentStatus === 'waiting_output';
+      body = `<div class="rev-2col">
+        <div class="stack">
+          <div class="card stack tight" style="background:linear-gradient(135deg,color-mix(in srgb,var(--accent-soft) 50%,var(--surface)),var(--surface));border-color:color-mix(in srgb,var(--accent) 28%,var(--line-soft))">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <span class="pill accent">Agent 全权剪辑</span>
+              <b style="font-size:14px">${hasDoneOutput ? 'Agent 已剪完成片并自动入库，可直接衔接封面与发布' : hasSource ? '已绑定原片，核对下方自动填好的提示词即可交给 Agent' : '先选定拍好的原片（.mp4 / .mov），系统会自动填好剪辑提示词'}</b>
+              <span class="grow"></span>
+              ${scriptBody ? `<button type="button" class="btn primary s" id="cutOpenPrompter">${PS.icon('spark', 'sm')}本期提词器（${scriptChars} 字）</button>` : ''}
+              <a class="btn s" href="#write">回写稿页 ›</a>
+            </div>
+            <div class="sub" style="font-size:12.5px;line-height:1.55">
+              <b>不做本机语音预转写 · 不强加任何 Skill</b>：选定原片后自动按你的模板填好提示词，你只负责审核；派发后会话在 Agent 中持久可见，剪完自动验收 <code>faststart</code> 并耦合进 <b>标题/封面</b> 与 <b>一键发布</b>。
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <b>1. 绑定本期原片</b>
+              <span class="grow"></span>
+              ${scriptBody ? `<span class="pill good">✓ 已耦合定稿（${scriptChars} 字）</span>` : '<span class="pill">未关联写稿正文</span>'}
+              <span class="pill ${env.ffmpeg ? 'good' : 'warn'}">ffmpeg ${env.ffmpeg ? '✓' : '缺失'}</span>
+            </div>
+            <div class="sys-2col">
+              <div><label class="sub" style="display:block;margin-bottom:4px">视频标题（统一工程目录名，自动衔接封面/发布）</label><input type="text" id="agTitle" value="${PS.esc(cp.title || '')}" placeholder="如：不要重复造轮子"></div>
+              <div>
+                <label class="sub" style="display:block;margin-bottom:4px">本机原片路径（.mp4 / .mov）</label>
+                <div class="row" style="gap:6px">
+                  <input type="text" id="agVideo" class="mono grow" value="${PS.esc(cp.sourceFile || '')}" placeholder="点右侧选文件，或粘贴本地 .mp4 / .mov 路径">
+                  ${PS.canPickNative ? '<button type="button" class="btn s" id="agPickVideoBtn">选文件…</button>' : ''}
+                </div>
+              </div>
+            </div>
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <button type="button" class="btn s" id="agPrepareBtn">校验原片并刷新提示词</button>
+              ${cp.videoInfo ? `<span class="sub mono" style="font-size:12px">已识别：${cp.videoInfo.width}×${cp.videoInfo.height} · ${cp.videoInfo.fps}fps · ${cp.videoInfo.durationText} · ${cp.videoInfo.sizeMb} MB</span>` : ''}
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="row" style="flex-wrap:wrap;gap:8px">
+              <b>2. 审核剪辑提示词（系统已自动填好，你只负责审核）</b>
+              <span class="grow"></span>
+              ${presets.length ? `<select id="agPresetSel" style="width:190px;font-size:12px"><option value="">使用设置默认模板</option>${presets.map((pr, idx) => `<option value="${idx}">${PS.esc(pr.name || `复现模板 ${idx + 1}`)}</option>`).join('')}</select>` : ''}
+              <a class="btn ghost s" href="#settings">去设置改模板 ⚙</a>
+            </div>
+            <textarea id="agPromptIn" rows="8" style="font-size:13px;line-height:1.65" placeholder="选好原片路径后自动填充你的提示词模板">${PS.esc(autoFilledPrompt)}</textarea>
+            <details class="sub">
+              <summary style="cursor:pointer;font-size:12px">查看系统自动附加的「落盘与衔接约定」（仅约定输出路径与回调，绝不限制 Agent 审美或调用 Skill）</summary>
+              <pre class="codebox" style="margin-top:8px;font-size:11.5px;white-space:pre-wrap">${PS.esc(cp.agentCouplingFooter || `成片将约定输出到统一工程目录 final/上传/视频（全平台）.mp4，剪辑手法文档输出到 analysis/剪辑手法文档.md，完成后自动回调 Park Studio 入库发布台。`)}</pre>
+            </details>
+            <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+              <label class="sub" style="font-size:12px">派发方式：</label>
+              <select id="agDispatchSel" style="width:240px;font-size:12.5px">
+                ${orcaInfo.installed ? `
+                  <option value="orca:antigravity" ${defaultDispatch === 'orca' && defaultOrcaAgent === 'antigravity' ? 'selected' : ''}>Orca 新对话 · Antigravity（推荐 · 可见）</option>
+                  <option value="orca:codex" ${defaultDispatch === 'orca' && defaultOrcaAgent === 'codex' ? 'selected' : ''}>Orca 新对话 · Codex（可见）</option>
+                  ${(orcaInfo.agents || []).filter(a => !['antigravity', 'codex'].includes(a.id)).map(a => `<option value="orca:${PS.esc(a.id)}" ${defaultDispatch === 'orca' && defaultOrcaAgent === a.id ? 'selected' : ''}>Orca 新对话 · ${PS.esc(a.label)}</option>`).join('')}
+                ` : ''}
+                <option value="cli" ${defaultDispatch === 'cli' ? 'selected' : ''}>后台持久化 CLI（${PS.esc(cutAg)} · 留会话 ID）</option>
+              </select>
+              <span class="grow"></span>
+              <button type="button" class="btn s" id="agCopyPromptBtn">${PS.icon('copy', 'sm')}仅复制完整提示词</button>
+              <button type="button" class="btn primary" id="agDispatchBtn" ${!hasSource ? 'disabled title="请先选择本机原片路径"' : ''}>${PS.icon('spark', 'sm')}${isWaiting ? '重新派发给 Agent 剪辑' : '审核通过 · 交给 Agent 全权剪辑'}</button>
+            </div>
+          </div>
+
+          ${(isWaiting || cp.agentSessionId || cp.agentFolder) ? `
+            <div class="card stack tight" style="border-color:${isWaiting ? 'var(--accent)' : hasDoneOutput ? 'var(--good)' : 'var(--line-soft)'}">
+              <div class="row" style="flex-wrap:wrap;gap:8px">
+                <span class="pill ${hasDoneOutput ? 'good' : isWaiting ? 'accent' : 'info'}">${hasDoneOutput ? '✓ 成片已验收并耦合入库' : isWaiting ? '● Agent 正在剪辑中（自动监测成片落盘）' : '已准备工程目录'}</span>
+                ${cp.agentBackend ? `<span class="sub mono" style="font-size:12px">${PS.esc(cp.agentBackend)}</span>` : ''}
+                <span class="grow"></span>
+                <button type="button" class="btn s" id="agPollNowBtn">🔄 立即检测成片并入库</button>
+                ${cp.agentFolder ? '<button type="button" class="btn s" id="agOpenFolderBtn">📂 打开工程目录</button>' : ''}
+              </div>
+              ${cp.agentSessionId ? `
+                <div class="row" style="padding:8px 10px;border-radius:8px;background:var(--sunk);gap:8px;flex-wrap:wrap">
+                  <div class="min0 grow">
+                    <div class="sub" style="font-size:11.5px">${cp.agentTransport === 'orca' ? '已创建的 Orca 可见对话会话（后期在 Orca 会话列表随时可见）' : '已持久化的 Agent CLI 会话（可在终端恢复续聊）'}</div>
+                    <div class="mono clip1" style="font-size:12px">${PS.esc(cp.agentSessionId)}</div>
+                    ${cp.agentResumeCmd ? `<div class="sub mono clip1" style="font-size:11px;margin-top:2px">恢复命令：${PS.esc(cp.agentResumeCmd)}</div>` : ''}
+                  </div>
+                  <button type="button" class="btn s" id="agCopySessionBtn">${PS.icon('copy', 'sm')}复制${cp.agentResumeCmd ? '恢复命令' : '会话 ID'}</button>
+                </div>
+              ` : ''}
+              ${cp.agentSessionId ? `
+                <div class="row" style="gap:6px">
+                  <input type="text" id="agRevisionIn" class="grow" placeholder="对当前成片有微调想法？输入一句话直接追发给同一条 Agent 会话…">
+                  <button type="button" class="btn s primary" id="agSendRevisionBtn">追发修改意见</button>
+                </div>
+              ` : ''}
+              <details class="sub">
+                <summary style="cursor:pointer;font-size:12px">兜底：如果 Agent 把成片保存到了其他路径，点这里手动指定并一键耦合入库</summary>
+                <div class="stack tight" style="margin-top:8px">
+                  <div class="row" style="gap:6px">
+                    <input type="text" id="agManualMp4In" class="mono grow" value="${PS.esc(cp.outputPath || cp.agentOutputTarget || '')}" placeholder="成片 .mp4 路径">
+                    ${PS.canPickNative ? '<button type="button" class="btn s" id="agPickManualMp4Btn">选成片…</button>' : ''}
+                  </div>
+                  <div class="row" style="gap:6px">
+                    <input type="text" id="agManualDocIn" class="mono grow" value="${PS.esc(cp.agentDocPath || cp.agentDocTarget || '')}" placeholder="可选：剪辑手法文档 .md 路径">
+                    ${PS.canPickNative ? '<button type="button" class="btn s" id="agPickManualDocBtn">选文档…</button>' : ''}
+                    <button type="button" class="btn primary s" id="agManualCompleteBtn">验收并入库发布台 ›</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="stack">
+          ${hasDoneOutput ? `
+            <div class="card stack tight" style="border-color:var(--good)">
+              <div class="row" style="flex-wrap:wrap;gap:6px">
+                <div class="min0 grow">
+                  <b style="color:var(--good)">✓ Agent 剪辑成片已验收落盘（已自动耦合后续流程）</b>
+                  <div class="sub mono clip1" style="font-size:11.5px">${PS.esc(cp.outputPath)}</div>
+                </div>
+              </div>
+              <div style="border-radius:10px;overflow:hidden;background:#0D0E10">
+                <video controls preload="metadata" style="width:100%;max-height:320px;display:block" src="/api/media/stream?path=${encodeURIComponent(cp.outputPath)}&t=${Date.now()}"></video>
+              </div>
+              ${cp.agentSummary ? `<div class="sub" style="font-size:12.5px;line-height:1.5">${PS.esc(cp.agentSummary)}</div>` : ''}
+              <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:2px">
+                <button type="button" class="btn primary" id="agGoCoverBtn">下一步：去生成标题与封面（Step 4） ›</button>
+                <button type="button" class="btn" id="agGoPublishBtn">直接去一键自动发布（Step 5） ›</button>
+              </div>
+            </div>
+          ` : hasSource ? `
+            <div class="card stack tight">
+              <b style="font-size:13.5px">当前已选原片预览</b>
+              <div style="border-radius:10px;overflow:hidden;background:#0D0E10">
+                <video controls preload="metadata" style="width:100%;max-height:260px;display:block" src="/api/media/stream?path=${encodeURIComponent(cp.sourceFile)}"></video>
+              </div>
+              <div class="sub mono clip1" style="font-size:11.5px">${PS.esc(cp.sourceFile)}</div>
+              ${cp.agentOutputTarget ? `<div class="sub mono clip1" style="font-size:11px">约定成片落盘：${PS.esc(cp.agentOutputTarget)}</div>` : ''}
+            </div>
+          ` : `
+            <div class="card stack tight">
+              <b style="font-size:13.5px">当前未选择原片</b>
+              <p class="sub m0" style="font-size:12.5px;line-height:1.6">在左侧选中你拍好的 <code>.mp4 / .mov</code>，系统会自动把视频路径填入你的剪辑提示词模板，你审核后一键派发给 Agent 即可。</p>
+            </div>
+          `}
+
+          ${cp.agentDocContent ? `
+            <div class="card stack tight">
+              <div class="row" style="flex-wrap:wrap;gap:8px">
+                <b style="font-size:13.5px">📄 Agent 详细剪辑手法文档（用于下条视频风格复现）</b>
+                <span class="grow"></span>
+                <button type="button" class="btn s" id="agCopyDocBtn">${PS.icon('copy', 'sm')}复制文档</button>
+                <button type="button" class="btn primary s" id="agSaveDocAsPresetBtn">存为复现提示词模板</button>
+              </div>
+              ${cp.agentDocPath ? `<div class="sub mono clip1" style="font-size:11px">${PS.esc(cp.agentDocPath)}</div>` : ''}
+              <div class="md-body" style="max-height:380px;overflow-y:auto;padding:12px 14px;background:var(--sunk);border-radius:9px;font-size:13px">${PS.md(cp.agentDocContent)}</div>
+            </div>
+          ` : ''}
+
+          ${readyProjs.length ? `<div class="card stack tight">
+            <div class="row"><b style="font-size:13.5px">快速从本地工程目录选一条视频</b><span class="sub clip1" style="font-size:11.5px">${PS.esc(PS.S.projects?.root || '')}</span></div>
+            ${readyProjs.map((p, idx) => `<div class="row" style="padding:7px 0;border-top:1px solid var(--line-soft);gap:8px">
+              <div class="min0 grow"><b class="clip1" style="display:block;font-size:12.5px">${PS.esc(p.name)}</b><div class="sub mono clip1" style="font-size:11px">${PS.esc(p.videoPath)}</div></div>
+              <button class="btn s" data-pick-proj="${idx}">填入</button>
+            </div>`).join('')}
+          </div>` : ''}
+        </div>
+      </div>`;
+    } else if (cutStep === 'import') {
       const readyProjs = (PS.S.projects?.projects || []).filter(p => p.videoPath).slice(0, 6);
       body = `<div class="rev-2col">
         <div class="stack">
@@ -2203,18 +2422,22 @@
       <div class="ph">
         <div>
           <h1>剪辑 · ${PS.esc(cp.title || '新建剪辑工程')}</h1>
-          <p>双模式本地剪辑：一键粗剪（${PS.esc(env.transcribe || (PS.isWin ? 'faster-whisper' : 'mlx-whisper'))} + ffmpeg）或高级动效（SRT + 镜头表）· <a href="#settings" class="pill" style="padding:1px 8px;font-size:11.5px">独立剪辑 Agent：${PS.esc(cutAg)} ⚙</a></p>
+          <p>${mode === 'agent'
+            ? `Agent 全权剪辑（不做本机转写 · 提示词模板自动填充 · 成片自动耦合封面与发布）· <a href="#settings" class="pill" style="padding:1px 8px;font-size:11.5px">剪辑提示词 & Agent：${PS.esc(cutAg)} ⚙</a>`
+            : `双模式本地剪辑：一键粗剪（${PS.esc(env.transcribe || (PS.isWin ? 'faster-whisper' : 'mlx-whisper'))} + ffmpeg）或高级动效（SRT + 镜头表）· <a href="#settings" class="pill" style="padding:1px 8px;font-size:11.5px">独立剪辑 Agent：${PS.esc(cutAg)} ⚙</a>`}</p>
         </div>
         <div class="acts" style="flex-wrap:wrap;gap:8px">
           <div class="seg">
+            <button class="${mode === 'agent' ? 'on' : ''}" data-cmode="agent">Agent 全权剪辑</button>
             <button class="${mode === 'rough' ? 'on' : ''}" data-cmode="rough">一键粗剪</button>
             <button class="${mode === 'motion' ? 'on' : ''}" data-cmode="motion">高级动效</button>
           </div>
+          ${mode !== 'agent' ? `
           <div class="stepper">
             <button class="step-btn ${cutStep === 'import' ? 'on' : ''}" data-cs="import"><i>1</i>导入转写</button>
             <button class="step-btn ${cutStep === 'plan' ? 'on' : ''}" data-cs="plan"><i>2</i>${mode === 'rough' ? '删口误 · Hook' : '镜头表'}</button>
             <button class="step-btn ${cutStep === 'render' ? 'on' : ''}" data-cs="render"><i>3</i>渲染落盘</button>
-          </div>
+          </div>` : ''}
         </div>
       </div>
       ${jobBoxHtml}
@@ -2259,6 +2482,25 @@
       }, 900);
     };
 
+    // 自动监测 Orca / 外部 Agent 剪辑成片落盘（离开剪辑页或完成后自动停止）
+    stopAgentWatch();
+    if (mode === 'agent' && (agentStatus === 'running' || agentStatus === 'waiting_output') && cp.agentFolder && !cutActiveJob) {
+      agentWatchTimer = setInterval(async () => {
+        if (!location.hash.startsWith('#cut')) { stopAgentWatch(); return; }
+        try {
+          const r = await PS.api('GET', `/api/cut/${cutId}/agent-poll`);
+          if (r.completed || r.status === 'done') {
+            stopAgentWatch();
+            if (r.cutProject) PS.S.cutProject = { ...PS.S.cutProject, ...r.cutProject };
+            if (r.publishEpisode?.id) PS.setActivePubEp(r.publishEpisode.id);
+            await PS.syncFromBackend();
+            PS.toast('Agent 剪辑成片已自动验收并入库发布台 ✓', 'good');
+            PS.pages.cut();
+          }
+        } catch (e) {}
+      }, 3200);
+    }
+
     main.querySelector('#clearCutJob')?.addEventListener('click', () => { cutActiveJob = null; PS.pages.cut(); });
     main.querySelectorAll('[data-cs]').forEach(b => b.onclick = () => { cutStep = b.dataset.cs; PS.pages.cut(b.dataset.cs); });
     main.querySelector('#cutOpenPrompter')?.addEventListener('click', () => {
@@ -2276,6 +2518,221 @@
       PS.pages.cut();
     });
 
+    // Agent 全权剪辑模式事件绑定
+    const refreshAgentPromptInBox = () => {
+      const vp = (main.querySelector('#agVideo')?.value || '').trim();
+      const tt = (main.querySelector('#agTitle')?.value || '').trim();
+      const ta = main.querySelector('#agPromptIn');
+      if (!ta) return;
+      const selIdx = main.querySelector('#agPresetSel')?.value;
+      const tpl = (selIdx !== '' && selIdx !== undefined && presets[+selIdx]) ? presets[+selIdx].prompt : defaultTpl;
+      const filled = fillCutPromptTemplate(tpl, {
+        video_path: vp,
+        title: tt,
+        output_path: cp.agentOutputTarget || '',
+        doc_path: cp.agentDocTarget || '',
+      });
+      ta.value = filled;
+      agentDraftOverride = filled;
+    };
+    const prepareAgentMedia = async () => {
+      const video_path = (main.querySelector('#agVideo')?.value || '').trim();
+      const title = (main.querySelector('#agTitle')?.value || '').trim();
+      if (!video_path) return PS.toast('请先选择本机原片路径（.mp4 / .mov）', 'warn');
+      try {
+        const selIdx = main.querySelector('#agPresetSel')?.value;
+        const tpl = (selIdx !== '' && selIdx !== undefined && presets[+selIdx]) ? presets[+selIdx].prompt : defaultTpl;
+        const res = await PS.api('POST', `/api/cut/${cutId}/agent-prepare`, {
+          video_path,
+          title,
+          prompt_text: tpl,
+          include_coupling_footer: true,
+        });
+        PS.S.cutProject = { ...PS.S.cutProject, ...res.cutProject };
+        agentDraftKey = `${cp.id || 1}::${res.cutProject.sourceFile || ''}::${res.cutProject.title || ''}`;
+        agentDraftOverride = res.workspace?.userPrompt || null;
+        PS.save();
+        PS.toast('原片校验通过，剪辑提示词已自动填好，请审核后派发 ✓', 'good');
+        PS.pages.cut();
+      } catch (err) {
+        PS.toast(err.message || '原片校验失败', 'warn');
+      }
+    };
+    main.querySelector('#agPickVideoBtn')?.addEventListener('click', async () => {
+      const p = await PS.pickNativePath({ mode: 'file', exts: ['mp4', 'mov', 'mkv', 'm4v'] });
+      if (p) {
+        main.querySelector('#agVideo').value = p;
+        await prepareAgentMedia();
+      }
+    });
+    main.querySelector('#agPrepareBtn')?.addEventListener('click', prepareAgentMedia);
+    main.querySelector('#agPresetSel')?.addEventListener('change', refreshAgentPromptInBox);
+    main.querySelector('#agPromptIn')?.addEventListener('input', e => { agentDraftOverride = e.currentTarget.value; });
+    main.querySelector('#agCopyPromptBtn')?.addEventListener('click', async () => {
+      const video_path = (main.querySelector('#agVideo')?.value || '').trim();
+      const title = (main.querySelector('#agTitle')?.value || '').trim();
+      const prompt_text = (main.querySelector('#agPromptIn')?.value || '').trim();
+      try {
+        let full = prompt_text;
+        if (video_path) {
+          const res = await PS.api('POST', `/api/cut/${cutId}/agent-prepare`, { video_path, title, prompt_text, include_coupling_footer: true });
+          PS.S.cutProject = { ...PS.S.cutProject, ...res.cutProject };
+          full = res.workspace?.fullPrompt || prompt_text;
+        }
+        await navigator.clipboard?.writeText(full);
+        PS.toast('已复制完整剪辑提示词（含工作台落盘路径约定） ✓', 'good');
+      } catch (err) {
+        navigator.clipboard?.writeText(prompt_text);
+        PS.toast('已复制提示词 ✓', 'good');
+      }
+    });
+    main.querySelector('#agDispatchBtn')?.addEventListener('click', async e => {
+      const video_path = (main.querySelector('#agVideo')?.value || '').trim();
+      const title = (main.querySelector('#agTitle')?.value || '').trim();
+      const prompt_text = (main.querySelector('#agPromptIn')?.value || '').trim();
+      if (!video_path) return PS.toast('请先选择本机原片路径', 'warn');
+      if (!prompt_text) return PS.toast('剪辑提示词不能为空', 'warn');
+      const selVal = main.querySelector('#agDispatchSel')?.value || 'cli';
+      const isOrca = selVal.startsWith('orca:');
+      const dispatch_mode = isOrca ? 'orca' : 'cli';
+      const orca_agent = isOrca ? selVal.slice(5) : '';
+      const btn = e.currentTarget;
+      const oldHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.textContent = isOrca ? '正在 Orca 拉起剪辑会话…' : '正在派发后台 Agent CLI…';
+      try {
+        const res = await PS.api('POST', `/api/cut/${cutId}/agent-dispatch`, {
+          video_path,
+          title,
+          prompt_text,
+          include_coupling_footer: true,
+          dispatch_mode,
+          orca_agent,
+          focus_orca: true,
+        });
+        if (res.cutProject) PS.S.cutProject = { ...PS.S.cutProject, ...res.cutProject };
+        PS.save();
+        if (res.transport === 'orca') {
+          PS.toast(`已在 Orca 开启可见剪辑对话（${orca_agent}）！工作台将自动检测成片落盘 ✓`, 'good');
+          PS.pages.cut();
+        } else if (res.job) {
+          watchJob(res.job, j => {
+            if (j.result?.publishEpisode?.id) PS.setActivePubEp(j.result.publishEpisode.id);
+          });
+        } else {
+          PS.pages.cut();
+        }
+      } catch (err) {
+        PS.toast(err.message || '派发剪辑 Agent 失败', 'warn');
+        btn.disabled = false;
+        btn.innerHTML = oldHtml;
+      }
+    });
+    main.querySelector('#agPollNowBtn')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const r = await PS.api('GET', `/api/cut/${cutId}/agent-poll?force=true`);
+        if (r.cutProject) PS.S.cutProject = { ...PS.S.cutProject, ...r.cutProject };
+        if (r.completed || r.status === 'done') {
+          if (r.publishEpisode?.id) PS.setActivePubEp(r.publishEpisode.id);
+          await PS.syncFromBackend();
+          PS.toast('已检测到成片并自动耦合入库发布台 ✓', 'good');
+        } else if (r.writing) {
+          PS.toast('检测到成片正在写入中，请稍候几秒再试', 'info');
+        } else {
+          PS.toast('暂未在约定目录检测到新成片 MP4，Agent 可能仍在剪辑中', 'warn');
+        }
+        PS.pages.cut();
+      } catch (err) {
+        PS.toast(err.message || '检测失败', 'warn');
+        btn.disabled = false;
+      }
+    });
+    main.querySelector('#agOpenFolderBtn')?.addEventListener('click', () => {
+      if (cp.agentFolder) PS.api('POST', '/api/system/open-folder', { path: cp.agentFolder }).catch(() => {});
+    });
+    main.querySelector('#agCopySessionBtn')?.addEventListener('click', () => {
+      const txt = cp.agentResumeCmd || cp.agentSessionId || '';
+      if (txt) {
+        navigator.clipboard?.writeText(txt);
+        PS.toast('已复制会话恢复信息 ✓', 'good');
+      }
+    });
+    main.querySelector('#agSendRevisionBtn')?.addEventListener('click', async e => {
+      const note = (main.querySelector('#agRevisionIn')?.value || '').trim();
+      if (!note) return PS.toast('请输入你想让 Agent 微调的修改意见', 'warn');
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await PS.api('POST', `/api/cut/${cutId}/agent-dispatch`, { revision_note: note });
+        if (res.cutProject) PS.S.cutProject = { ...PS.S.cutProject, ...res.cutProject };
+        PS.save();
+        if (res.job) {
+          watchJob(res.job, j => {
+            if (j.result?.publishEpisode?.id) PS.setActivePubEp(j.result.publishEpisode.id);
+          });
+        } else {
+          PS.toast('已追发修改意见到原 Orca 对话会话，工作台将继续自动监测新成片 ✓', 'good');
+          PS.pages.cut();
+        }
+      } catch (err) {
+        PS.toast(err.message || '追发修改意见失败', 'warn');
+        btn.disabled = false;
+      }
+    });
+    main.querySelector('#agPickManualMp4Btn')?.addEventListener('click', async () => {
+      const p = await PS.pickNativePath({ mode: 'file', exts: ['mp4', 'mov'] });
+      if (p) main.querySelector('#agManualMp4In').value = p;
+    });
+    main.querySelector('#agPickManualDocBtn')?.addEventListener('click', async () => {
+      const p = await PS.pickNativePath({ mode: 'file', exts: ['md', 'txt'] });
+      if (p) main.querySelector('#agManualDocIn').value = p;
+    });
+    main.querySelector('#agManualCompleteBtn')?.addEventListener('click', async e => {
+      const output_video = (main.querySelector('#agManualMp4In')?.value || '').trim();
+      const doc_path = (main.querySelector('#agManualDocIn')?.value || '').trim();
+      e.currentTarget.disabled = true;
+      try {
+        const res = await PS.api('POST', `/api/cut/${cutId}/agent-complete`, { output_video, doc_path });
+        if (res.cutProject) PS.S.cutProject = { ...PS.S.cutProject, ...res.cutProject };
+        if (res.publishEpisode?.id) PS.setActivePubEp(res.publishEpisode.id);
+        await PS.syncFromBackend();
+        PS.toast('成片已验收并自动入库发布台，可直接去生成封面与自动发布 ✓', 'good');
+        PS.pages.cut();
+      } catch (err) {
+        PS.toast(err.message || '入库失败', 'warn');
+        e.currentTarget.disabled = false;
+      }
+    });
+    main.querySelector('#agGoCoverBtn')?.addEventListener('click', async () => {
+      if (cp.publishEpisodeId) PS.setActivePubEp(cp.publishEpisodeId);
+      await PS.syncFromBackend();
+      location.hash = '#pub-pack';
+    });
+    main.querySelector('#agGoPublishBtn')?.addEventListener('click', async () => {
+      if (cp.publishEpisodeId) PS.setActivePubEp(cp.publishEpisodeId);
+      await PS.syncFromBackend();
+      location.hash = '#pub-confirm';
+    });
+    main.querySelector('#agCopyDocBtn')?.addEventListener('click', () => {
+      if (cp.agentDocContent) {
+        navigator.clipboard?.writeText(cp.agentDocContent);
+        PS.toast('已复制 Agent 剪辑手法文档 ✓', 'good');
+      }
+    });
+    main.querySelector('#agSaveDocAsPresetBtn')?.addEventListener('click', async () => {
+      const name = window.prompt('给这套可复现风格模板起个名字：', `${cp.title || '视频'} · 风格复现版`);
+      if (!name || !name.trim()) return;
+      const presetPrompt = `{{video_path}}    这是我的新视频地址  请你完全复现下面这份剪辑手法文档中的整体风格、剪辑节奏、花字位置、动效和配乐思路来剪辑这条视频（不要调用任何skill，按文档里的细节稳定复现）：\n\n${cp.agentDocContent || ''}`;
+      const nextPresets = [...presets, { id: `preset_${Date.now()}`, name: name.trim(), prompt: presetPrompt }];
+      PS.S.settings.cutAgentPromptPresets = nextPresets;
+      await PS.api('PUT', '/api/settings', { cutAgentPromptPresets: nextPresets }).catch(() => {});
+      PS.save();
+      PS.toast(`已保存复现模板「${name.trim()}」，下条视频可在剪辑页下拉一键套用 ✓`, 'good');
+      PS.pages.cut();
+    });
+
     // Step 1: 导入原片/SRT + 后台离线转写
     main.querySelector('#pickVideoBtn')?.addEventListener('click', async () => {
       const p = await PS.pickNativePath({ mode: 'file', exts: ['mp4', 'mov', 'mkv', 'm4v'] });
@@ -2286,9 +2743,15 @@
       if (p) main.querySelector('#ciSrt').value = p;
     });
     const readyProjs = (PS.S.projects?.projects || []).filter(p => p.videoPath).slice(0, 6);
-    main.querySelectorAll('[data-pick-proj]').forEach(b => b.onclick = () => {
+    main.querySelectorAll('[data-pick-proj]').forEach(b => b.onclick = async () => {
       const p = readyProjs[+b.dataset.pickProj];
       if (!p) return;
+      if (mode === 'agent') {
+        if (main.querySelector('#agTitle')) main.querySelector('#agTitle').value = p.title || p.name;
+        if (main.querySelector('#agVideo')) main.querySelector('#agVideo').value = p.videoPath;
+        await prepareAgentMedia();
+        return;
+      }
       main.querySelector('#ciTitle').value = p.title || p.name;
       main.querySelector('#ciVideo').value = p.videoPath;
     });

@@ -518,3 +518,470 @@ def run_agent_execute(
         return {"text": _clean_cli_output(done.stdout) or "Antigravity CLI 执行完成", "backend": "agy", "model": model or "default", "executed": True}
 
     raise AIError(f"不支持的剪辑执行引擎：{eff_backend}")
+
+
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_ORCA_SESSION_RE = re.compile(r"\borca_session_id:[0-9a-fA-F-]+\b")
+
+
+def find_orca_cli() -> str | None:
+    """探测本机 Orca CLI 可执行文件（优先环境变量、PATH、常见安装目录）。"""
+    env_cmd = str(os.environ.get("ORCA_CLI_COMMAND") or "").strip()
+    if env_cmd and Path(env_cmd).is_file():
+        return env_cmd
+    found = _which("orca")
+    if found:
+        return found
+    candidates: list[Path] = []
+    if _IS_WIN:
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        candidates.extend([
+            Path(local_app) / "Programs" / "orca" / "resources" / "bin" / "orca.exe",
+            Path(local_app) / "Programs" / "Orca" / "resources" / "bin" / "orca.exe",
+        ])
+    else:
+        candidates.extend([
+            Path("/Applications/Orca.app/Contents/Resources/bin/orca"),
+            Path.home() / "Applications" / "Orca.app" / "Contents/Resources/bin/orca",
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def detect_orca(*, runner: Any = subprocess.run) -> dict[str, Any]:
+    """返回本机 Orca CLI 安装状态及可用 Agent 列表。"""
+    orca_bin = find_orca_cli()
+    if not orca_bin:
+        return {"installed": False, "path": "", "agents": []}
+    agents_list: list[dict[str, str]] = []
+    if runner is subprocess.run:
+        try:
+            r = runner(
+                [orca_bin, "agent", "installed"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                env=_env(),
+                check=False,
+            )
+            if r.returncode == 0:
+                for ln in (r.stdout or "").splitlines():
+                    parts = ln.strip().split(None, 1)
+                    if parts and re.match(r"^[a-zA-Z0-9_-]+$", parts[0]):
+                        agents_list.append({"id": parts[0], "label": parts[1].strip() if len(parts) > 1 else parts[0]})
+        except Exception:
+            pass
+    if not agents_list:
+        agents_list = [
+            {"id": "antigravity", "label": "Antigravity"},
+            {"id": "codex", "label": "Codex"},
+        ]
+    return {"installed": True, "path": orca_bin, "agents": agents_list}
+
+
+def _extract_id_recursive(obj: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(obj, dict):
+        for k in keys:
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for v in obj.values():
+            found = _extract_id_recursive(v, keys)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _extract_id_recursive(item, keys)
+            if found:
+                return found
+    return ""
+
+
+def _resolve_orca_worktree(
+    orca_bin: str,
+    target_dir: Path,
+    *,
+    preferred: str = "",
+    runner: Any = subprocess.run,
+) -> str:
+    pref = (preferred or "").strip()
+    if pref:
+        return pref
+    norm_target = str(target_dir.expanduser().resolve()).replace("\\", "/").lower().rstrip("/")
+    try:
+        r = runner(
+            [orca_bin, "worktree", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            env=_env(),
+            check=False,
+        )
+        if r.returncode == 0:
+            candidates: list[tuple[int, str]] = []
+            for ln in (r.stdout or "").splitlines():
+                m = re.search(r"host=\S+\s+(.+?)\s*$", ln)
+                if not m:
+                    continue
+                wt_path = m.group(1).strip()
+                wt_norm = wt_path.replace("\\", "/").lower().rstrip("/")
+                if norm_target == wt_norm or norm_target.startswith(wt_norm + "/"):
+                    candidates.append((len(wt_norm), f"path:{wt_path}"))
+            if candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                return candidates[0][1]
+    except Exception:
+        pass
+    return "active"
+
+
+def _prepare_prompt_for_cli(prompt: str, *, prompt_file: Path | None, max_inline: int = 6000) -> str:
+    """长提示词落盘到文件，仅传短指令指向该文件，彻底规避 Windows 32KB 命令行长度上限。"""
+    if prompt_file is not None:
+        prompt_file.parent.mkdir(parents=True, exist_ok=True)
+        prompt_file.write_text(prompt, encoding="utf-8")
+    if prompt_file is not None and len(prompt) > max_inline:
+        return (
+            f"请先完整读取文件 {prompt_file}，并严格按其中的全部要求完成本次视频剪辑、"
+            "输出详细剪辑文档以及完成后自动回调 Park Studio。"
+        )
+    return prompt
+
+
+def launch_orca_agent_session(
+    prompt: str,
+    *,
+    cwd: Path,
+    agent: str = "antigravity",
+    model: str = "",
+    worktree: str = "",
+    focus: bool = True,
+    prompt_file: Path | None = None,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """在 Orca 中拉起一个真实可见的持久化 Chat 对话会话并自动提交剪辑提示词。"""
+    orca_bin = find_orca_cli()
+    if not orca_bin and runner is subprocess.run:
+        raise AIError("本机未检测到 Orca CLI，请确认已安装并打开 Orca，或切换为「后台 Agent CLI」模式")
+    orca_exe = orca_bin or "orca"
+    ag = (agent or "antigravity").strip() or "antigravity"
+    wt = _resolve_orca_worktree(orca_exe, cwd, preferred=worktree, runner=runner)
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+
+    argv = [
+        orca_exe, "agent", "launch",
+        "--agent", ag,
+        "--worktree", wt,
+        "--surface", "chat",
+        "--prompt", effective_prompt,
+        "--json",
+    ]
+    m = (model or "").strip()
+    if m and m.lower() not in ("default", "neon"):
+        argv += ["--model", m]
+    if focus:
+        argv.append("--focus")
+
+    done = _exec_cli(runner, argv, label=f"Orca Agent ({ag})", timeout=45, env=_env(), cwd=str(cwd))
+    raw_out = (done.stdout or "").strip()
+    raw_err = (done.stderr or "").strip()
+    if done.returncode != 0:
+        detail = (raw_err or raw_out or "未知错误")[-320:]
+        raise AIError(f"Orca 启动剪辑会话失败（请确认 Orca 桌面端已打开）：{detail}")
+
+    parsed = extract_json_block(raw_out) if raw_out else None
+    session_id = ""
+    if isinstance(parsed, dict):
+        session_id = _extract_id_recursive(parsed, ("sessionId", "orcaSessionId", "agentSessionId", "session_id", "conversationId", "id"))
+    if not session_id:
+        m_sid = _ORCA_SESSION_RE.search(raw_out)
+        if m_sid:
+            session_id = m_sid.group(0)
+        else:
+            m_uuid = _UUID_RE.search(raw_out)
+            if m_uuid:
+                session_id = f"orca_session_id:{m_uuid.group(0)}"
+
+    return {
+        "ok": True,
+        "transport": "orca",
+        "backend": f"orca/{ag}",
+        "agent": ag,
+        "model": m or "default",
+        "worktree": wt,
+        "sessionId": session_id,
+        "resumeCmd": f'orca agent send {session_id} "<你的修改意见>"' if session_id else "",
+        "promptFile": str(prompt_file) if prompt_file else "",
+        "raw": parsed if isinstance(parsed, dict) else {"stdout": raw_out[:500]},
+    }
+
+
+def send_orca_agent_message(
+    session_id: str,
+    prompt: str,
+    *,
+    prompt_file: Path | None = None,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """向已创建的 Orca 剪辑会话追发修改意见，复用同一条可见对话上下文。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        raise AIError("缺少 Orca 会话 ID，请重新发起剪辑任务")
+    orca_bin = find_orca_cli()
+    if not orca_bin and runner is subprocess.run:
+        raise AIError("本机未检测到 Orca CLI")
+    orca_exe = orca_bin or "orca"
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+    argv = [orca_exe, "agent", "send", sid, effective_prompt, "--json"]
+    done = _exec_cli(runner, argv, label="Orca Agent 追发消息", timeout=30, env=_env())
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "未知错误").strip()[-280:]
+        raise AIError(f"向 Orca 会话追发修改意见失败：{detail}")
+    return {
+        "ok": True,
+        "transport": "orca",
+        "sessionId": sid,
+        "raw": extract_json_block(done.stdout or "") or {"stdout": (done.stdout or "").strip()[:400]},
+    }
+
+
+def _parse_jsonl_or_json(raw: str) -> tuple[str, str]:
+    """从 agy / codex / claude 的 JSON 或 JSONL 输出中提取 (session_id, text)。"""
+    raw_s = (raw or "").strip()
+    if not raw_s:
+        return "", ""
+    sid = ""
+    texts: list[str] = []
+    # 1. 先尝试整体 JSON
+    try:
+        obj = json.loads(raw_s)
+        if isinstance(obj, dict):
+            sid = _extract_id_recursive(obj, ("conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "threadId"))
+            txt = obj.get("result") or obj.get("text") or obj.get("output") or obj.get("message") or ""
+            if isinstance(txt, str) and txt.strip():
+                return sid, txt.strip()
+            return sid, raw_s
+    except ValueError:
+        pass
+    # 2. 按 JSONL 逐行解析（codex --json / stream-json）
+    for ln in raw_s.splitlines():
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not sid:
+            sid = _extract_id_recursive(obj, ("thread_id", "threadId", "conversation_id", "conversationId", "session_id", "sessionId"))
+        for k in ("result", "text", "last_message", "message"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                texts.append(v.strip())
+    if texts:
+        return sid, texts[-1]
+    return sid, _clean_cli_output(raw_s)
+
+
+def run_agent_cut_persistent(
+    prompt: str,
+    *,
+    cwd: Path,
+    extra_dirs: list[Path] | None = None,
+    resume_id: str = "",
+    prompt_file: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+    timeout: int = 900,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """以持久化会话方式调用本机 Agent CLI（agy / codex / claude / gemini / custom）执行全权剪辑。
+
+    特点：
+    - 保留 conversation_id / thread_id / session_id（codex 绝不传 --ephemeral），后期可在对应 Agent 中查看并续聊；
+    - 自动把原片所在目录加入 --add-dir，防止跨盘读写被沙盒拦截；
+    - 支持通过 resume_id 在同一会话内追发返工修改指令。
+    """
+    cfg = cfg or config.load_config()
+    if not cfg.get("cutAgentAllowExec"):
+        raise AIError("尚未授权剪辑 Agent 执行本地文件操作。请在「系统 → 独立剪辑 Agent」开启「授权剪辑 Agent 真执行模式」。")
+
+    cut_backend = str(cfg.get("cutAgentBackend") or "inherit").strip().lower()
+    eff_backend = str(cfg.get("aiBackend") or "agy").strip().lower() if cut_backend in ("", "inherit") else cut_backend
+    model = str(cfg.get("cutAgentModel") or (cfg.get("aiModel") if cut_backend in ("", "inherit") else "") or "").strip()
+
+    cwd = Path(cwd).expanduser().resolve()
+    cwd.mkdir(parents=True, exist_ok=True)
+    dirs = [Path(d).expanduser().resolve() for d in (extra_dirs or []) if d]
+    unique_dirs: list[Path] = []
+    for d in dirs:
+        if d.is_dir() and d != cwd and d not in unique_dirs:
+            unique_dirs.append(d)
+
+    env = _env()
+    rid = (resume_id or "").strip()
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+
+    if cut_backend == "custom":
+        cmd_tpl = str(cfg.get("cutAgentCmd") or "").strip()
+        if not cmd_tpl:
+            raise AIError("独立剪辑 Agent 选了「自定义命令」，但未填写 CLI 命令")
+        cmd = (
+            cmd_tpl
+            .replace("{dir}", str(cwd))
+            .replace("{prompt_file}", str(prompt_file or ""))
+            .replace("{worktable}", str(cwd / "analysis" / "worktable.json"))
+        )
+        done = runner(cmd, input=prompt, shell=True, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, check=False)
+        if done.returncode != 0:
+            raise AIError(f"自定义剪辑命令执行失败：{(done.stderr or done.stdout or '').strip()[-280:]}")
+        return {
+            "ok": True,
+            "transport": "cli",
+            "backend": "custom",
+            "model": cmd.split()[0],
+            "sessionId": rid,
+            "resumeCmd": "",
+            "text": (done.stdout or "").strip() or "自定义剪辑命令执行完成",
+            "executed": True,
+        }
+
+    if eff_backend in ("api", "gemini-api"):
+        raise AIError(
+            "纯 API 模式（Gemini API / 可选 API）只能输出文字，无法动手剪辑视频。"
+            "请在「系统 → 独立剪辑 Agent」切换为 Antigravity (agy) / Codex / Claude Code，或改用「发送到 Orca 新会话」。"
+        )
+
+    if eff_backend == "agy":
+        binary = _which("agy")
+        if not binary and runner is subprocess.run:
+            raise AIError("本机未检测到 agy CLI，请安装 Antigravity CLI 或改用 Orca / Codex")
+        argv = [binary or "agy"]
+        if rid:
+            argv += ["-r", rid]
+        argv += ["-p", effective_prompt, "--mode", "auto", "--output-format", "json"]
+        if model and model.lower() != "neon":
+            argv += ["--model", model]
+        for d in unique_dirs:
+            argv += ["--add-dir", str(d)]
+        done = _exec_cli(runner, argv, label="Antigravity CLI (agy)", timeout=timeout, env=env, cwd=str(cwd))
+        if done.returncode != 0:
+            raise AIError(f"Antigravity CLI 剪辑执行失败：{(done.stderr or done.stdout or '').strip()[-320:]}")
+        sid, text = _parse_jsonl_or_json(done.stdout or "")
+        final_sid = sid or rid
+        return {
+            "ok": True,
+            "transport": "cli",
+            "backend": "agy",
+            "model": model or "default",
+            "sessionId": final_sid,
+            "resumeCmd": f"agy -r {final_sid}" if final_sid else "agy agentview",
+            "text": text or "Antigravity CLI 剪辑执行完成",
+            "executed": True,
+        }
+
+    if eff_backend == "codex":
+        binary = _which("codex")
+        if not binary and runner is subprocess.run:
+            raise AIError("本机未检测到 codex CLI，请先安装并运行 codex login")
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
+            out_path = tmp.name
+        try:
+            if rid:
+                argv = [binary or "codex", "exec", "resume", rid, "--skip-git-repo-check", "--json", "-o", out_path]
+                if model and not model.lower().startswith("gemini") and model.lower() != "neon":
+                    argv += ["-m", model]
+                argv.append("-")
+            else:
+                argv = [
+                    binary or "codex", "exec",
+                    "--skip-git-repo-check",
+                    "-s", "workspace-write",
+                    "-C", str(cwd),
+                    "--json",
+                    "-o", out_path,
+                ]
+                for d in unique_dirs:
+                    argv += ["--add-dir", str(d)]
+                if model and not model.lower().startswith("gemini") and model.lower() != "neon":
+                    argv += ["-m", model]
+                argv.append("-")
+            done = runner(argv, input=prompt, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, check=False)
+            if done.returncode != 0:
+                raise AIError(f"Codex 剪辑执行失败：{(done.stderr or done.stdout or '').strip()[-320:]}")
+            sid, json_text = _parse_jsonl_or_json(done.stdout or "")
+            final_sid = sid or rid
+            text = Path(out_path).read_text(encoding="utf-8", errors="replace").strip() if Path(out_path).is_file() else ""
+            if not text:
+                text = json_text or "Codex 剪辑执行完成"
+            return {
+                "ok": True,
+                "transport": "cli",
+                "backend": "codex",
+                "model": model or "default",
+                "sessionId": final_sid,
+                "resumeCmd": f"codex resume {final_sid}" if final_sid else "codex resume --last",
+                "text": text,
+                "executed": True,
+            }
+        finally:
+            try:
+                Path(out_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if eff_backend == "claude":
+        binary = _which("claude")
+        if not binary and runner is subprocess.run:
+            raise AIError("本机未检测到 claude CLI，请先安装并运行 claude 登录")
+        argv = [binary or "claude", "-p", effective_prompt, "--output-format", "json", "--allowedTools", "Bash,Read,Write,Edit"]
+        if rid:
+            argv += ["--resume", rid]
+        if model and not model.lower().startswith("gemini") and model.lower() != "neon":
+            argv += ["--model", model]
+        done = _exec_cli(runner, argv, label="Claude Code", timeout=timeout, env=env, cwd=str(cwd))
+        if done.returncode != 0:
+            raise AIError(f"Claude Code 剪辑执行失败：{(done.stderr or done.stdout or '').strip()[-320:]}")
+        sid, text = _parse_jsonl_or_json(done.stdout or "")
+        final_sid = sid or rid
+        return {
+            "ok": True,
+            "transport": "cli",
+            "backend": "claude",
+            "model": model or "default",
+            "sessionId": final_sid,
+            "resumeCmd": f"claude --resume {final_sid}" if final_sid else "",
+            "text": text or "Claude Code 剪辑执行完成",
+            "executed": True,
+        }
+
+    if eff_backend == "gemini":
+        binary = _which("gemini")
+        if not binary and runner is subprocess.run:
+            raise AIError("本机未检测到 gemini CLI，请先安装或切换为 Orca / Antigravity / Codex")
+        argv = [binary or "gemini"]
+        if model:
+            argv += ["-m", model]
+        argv += ["--yolo", "-p", effective_prompt, "-o", "text"]
+        done = _exec_cli(runner, argv, label="Gemini CLI", timeout=timeout, env=env, cwd=str(cwd))
+        if done.returncode != 0:
+            raise AIError(f"Gemini CLI 剪辑执行失败：{(done.stderr or done.stdout or '').strip()[-320:]}")
+        return {
+            "ok": True,
+            "transport": "cli",
+            "backend": "gemini",
+            "model": model or "default",
+            "sessionId": rid,
+            "resumeCmd": "",
+            "text": _clean_cli_output(done.stdout) or "Gemini CLI 剪辑执行完成",
+            "executed": True,
+        }
+
+    raise AIError(f"不支持的剪辑执行引擎：{eff_backend}")

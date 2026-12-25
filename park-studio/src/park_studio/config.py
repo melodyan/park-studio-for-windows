@@ -12,6 +12,14 @@ _IS_WIN = sys.platform.startswith("win")
 _DEFAULT_PROJECT_ROOT = "~/Videos/ParkStudio" if _IS_WIN else "~/Movies/ParkStudio"
 _DEFAULT_TRANSCRIBE_ENGINE = "mlx-whisper" if sys.platform == "darwin" else "faster-whisper"
 
+DEFAULT_CUT_AGENT_PROMPT = (
+    "{{video_path}}    这是我的视频地址  我想让你帮我剪一下这个视频  体现出你的审美  "
+    "这个视频全权交给你做剪辑   不要调用任何skill   完全用你自己的能力   你的审美  你的想法   "
+    "音效  音乐啊  也由你来制作   剪辑完毕后  请你出一份详细的剪辑文档  把你这次的剪辑手法，"
+    "整体风格，素材贴片，花字摆放的位置，还有动画是怎么添加的、音乐是怎么选择的，帮我整理成一份完整的文档，"
+    "尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个风格出来"
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "owner": "Creator",
     "aiBackend": "gemini",          # gemini | claude | codex | api
@@ -20,6 +28,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cutAgentModel": "",            # 独立剪辑 Agent 模型（留空跟随该引擎默认）
     "cutAgentCmd": "",              # 自定义剪辑 CLI / Skill 命令（选 custom 时使用）
     "cutAgentAllowExec": False,     # 是否授权剪辑 Agent 在当前视频工程目录内读写文件并执行剪辑/封面脚本
+    "cutAgentPromptTemplate": DEFAULT_CUT_AGENT_PROMPT,  # Agent 全权剪辑默认提示词模板（支持 {{video_path}} 等变量）
+    "cutAgentPromptPresets": [],    # 用户保存的剪辑提示词模板列表 [{"id", "name", "prompt"}]
+    "cutAgentDispatchMode": "orca", # orca（优先在 Orca 开可见对话）| cli（直接调本机 Agent CLI 并持久化会话）
+    "cutAgentOrcaAgent": "antigravity",  # Orca 启动的 Agent ID：antigravity | codex | dsh
+    "cutAgentOrcaWorktree": "",     # 可选：指定 Orca worktree 选择器，留空自动按工程目录匹配
     "editEngine": "auto",           # auto（中/重动效且 Editroom 在线时直连）| ffmpeg | editroom
     "editroomMcpUrl": "http://127.0.0.1:47920/mcp",
     "platformTransportMode": "cli_first",  # cli_first（官方 CLI 优先，未就绪自动回退 Chrome CDP）| cdp_only

@@ -193,6 +193,30 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "studio_get_cut_brief",
+        "description": "获取当前「Agent 全权剪辑」任务包（原片路径、上游定稿路径、约定的成片输出路径与剪辑文档路径、用户剪辑提示词）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cut_id": {"type": "integer", "default": 1, "description": "剪辑工程 ID（默认 1）"}
+            },
+        },
+    },
+    {
+        "name": "studio_complete_agent_cut",
+        "description": "Agent 剪辑完成后调用此工具回传成片路径与详细剪辑手法文档路径：自动校验并补齐 faststart、同步入库发布工作台，无缝衔接后续封面生成与多平台自动发布。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cut_id": {"type": "integer", "default": 1, "description": "剪辑工程 ID（默认 1）"},
+                "output_video": {"type": "string", "description": "最终成片 MP4 绝对路径（留空自动扫描工程目录 final/上传/）"},
+                "doc_path": {"type": "string", "description": "详细剪辑手法文档 Markdown 绝对路径（留空自动扫描 analysis/）"},
+                "final_transcript": {"type": "string", "description": "可选：成片最终口播逐字稿（留空自动使用上游定稿正文）"},
+                "summary": {"type": "string", "description": "可选：本次剪辑手法与成片摘要"},
+            },
+        },
+    },
+    {
         "name": "studio_commit_cli_publish",
         "description": "仅在向用户展示最终视频文件、自定义封面、完整标题/话题与可见范围并获得用户明确确认后，通过平台官方 CLI（如 douyin-open-cli）执行官方上传视频+封面+投稿。",
         "inputSchema": {
@@ -312,6 +336,17 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, base_url: st
         }, base_url=base_url, timeout=180.0)
     if name == "studio_cli_adapters_status":
         return _call_backend("GET", "/api/cli-adapters", base_url=base_url, timeout=20.0)
+    if name == "studio_get_cut_brief":
+        cid = int(a.get("cut_id") or 1)
+        return _call_backend("GET", f"/api/cut/{cid}/agent-brief", base_url=base_url, timeout=20.0)
+    if name == "studio_complete_agent_cut":
+        cid = int(a.get("cut_id") or 1)
+        return _call_backend("POST", f"/api/cut/{cid}/agent-complete", {
+            "output_video": a.get("output_video", ""),
+            "doc_path": a.get("doc_path", ""),
+            "final_transcript": a.get("final_transcript", ""),
+            "summary": a.get("summary", ""),
+        }, base_url=base_url, timeout=180.0)
     if name == "studio_commit_cli_publish":
         st = _call_backend("GET", "/api/workflow/status", base_url=base_url, timeout=20.0)
         ep_id = (st.get("activeItem") or {}).get("episodeId")

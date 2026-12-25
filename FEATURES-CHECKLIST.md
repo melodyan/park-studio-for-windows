@@ -1,7 +1,7 @@
 # Park Studio 工作台 · 全量功能清单（逐项验收表）
 
 > 访问入口：<http://127.0.0.1:8792/#dashboard>
-> 扫描范围：`E:\工作台\park-studio` 全部 28 个后端模块（130+ HTTP API、17 个 MCP 工具、5 个 CLI 子命令）+ 7 大前端工作台页面 + 工作台 Windows 脚本
+> 扫描范围：`E:\工作台\park-studio` 全部 28 个后端模块（135+ HTTP API、19 个 MCP 工具、5 个 CLI 子命令）+ 7 大前端工作台页面 + 工作台 Windows 脚本
 > 使用方式：逐项实测体验后，将 `[ ]` 改为 `[x]`，并在「备注 / 待改」记下问题或优化想法。
 
 ---
@@ -34,7 +34,7 @@
 - [ ] **F-14｜媒体与字幕导入 + 网页预览（`#cut`）**：支持原生文件选择框选取 `.mp4/.mov` 原片与 `.srt` 字幕，读取分辨率/帧率/时长并流式预览（`/api/cut/{id}/import-media`、`/api/media/stream`）
 - [ ] **F-15｜本机免费离线语音转写 + 自动标口误**：调用本机 `faster-whisper` 生成词级时间戳逐字稿，自动标出长停顿、说错重来与语气词（`POST /api/cut/{id}/transcribe`）
 - [ ] **F-16｜AI 字幕错别字校对**：烧字幕前自动修正同音错别字与专有名词拼写，不改原意（`POST /api/cut/{id}/proofread`）
-- [ ] **F-17｜独立剪辑 Agent 排 Hook 与全权剪辑模式（`#cut`）**：按轻/中/重动效密度自动挑选高能 Hook、标废段并生成时间轴镜头表（`POST /api/cut/{id}/ai-plan`）；另支持 **Agent 全权剪辑模式**——内置可复用提示词模板与复现预设，支持 Orca 可见对话 / 本机 CLI 持久化会话派发与追问修改，完成后自动验收成片 MP4 与剪辑手法文档并无缝回填发布台（`GET/POST /api/cut/{id}/agent-*`）
+- [ ] **F-17｜独立剪辑 Agent 排 Hook 与全权剪辑模式（`#cut`）**：按轻/中/重动效密度自动挑选高能 Hook、标废段并生成时间轴镜头表（`POST /api/cut/{id}/ai-plan`）；另支持 **Agent 全权剪辑模式**——内置可复用提示词模板（默认隐藏折叠、一键展开微调，并支持直跳 `#settings/cut-prompt`），支持 Orca 可见对话 / 本机 CLI 持久化会话派发与追问修改，完成后自动验收成片 MP4 并无缝回填发布台（界面保持清爽不展示复现文档，`GET/POST /api/cut/{id}/agent-*`）
 - [ ] **F-18｜一键粗剪渲染成片**：基于勾选的删留句与 Hook，执行 FFmpeg 两遍 `-16 LUFS` 响度统一 + ASS 胶囊字幕烧录 + 可选 16:9 适配 + `faststart` 封装，自动落盘到 `final/上传/` 并载入发布台（`POST /api/cut/{id}/render`）
 - [ ] **F-19｜高级动效导出与多语言字幕翻译**：导出标准 `worktable.json` 供外部剪辑 Agent 执行（`/api/cut/{id}/export-worktable`）；AI 翻译英文或中英双语 `.srt` 外挂字幕（`/api/cut/{id}/translate-srt`）
 - [ ] **F-20｜视觉素材库（`#materials`）**：浏览内置及自定义视觉参考图片、动效模板与提示词（`/api/materials`）
@@ -44,13 +44,13 @@
 ## 四、多平台打包与发布（Publish · `#pub-pack` / `#pub-confirm` / `#pub-sent`）
 
 - [ ] **F-21｜工程目录扫描与打包预检（`#pub-pack`）**：自动扫描 `projectRoot` 期次目录导入成片/封面/文案，校验 MP4 `faststart` 与文件完整度（`/api/projects`、`/api/publish/from-project`、`/api/publish/{id}/pack`）
-- [ ] **F-22｜AI 6 动机备选标题**：基于逐字稿/稿件生成 6 个不同点击动机（反差/冲突/数字/场景/悬念/结果）标题与推荐封面大字并一键采用（`/api/publish/{id}/titles`、`/pick-title`）
-- [ ] **F-23｜内置封面工坊（3 模式 × 3 比例 + 英文图文卡）**：
+- [ ] **F-22｜AI 6 动机备选标题 + Agent 全权起标题**：基于逐字稿/稿件生成 6 个不同点击动机（反差/冲突/数字/场景/悬念/结果）标题与推荐封面大字并一键采用（`/api/publish/{id}/titles`、`/pick-title`）；另支持 **Agent 全权起标题**（`agent-*`，带 `📝 提示词` 一键查看/默认隐藏）、**备选标题「改后采用」** 与 **「编辑主标题」**
+- [ ] **F-23｜内置封面工坊（3 模式 × 3 比例 + Agent 全权做封面 + 全屏放大）**：
   - `local`：FFmpeg + Windows 微软雅黑 1 秒出竖版 9:16、横版 4:3、16:9 三张封面；
   - `studio`：Codex `image_gen` 棚拍级封面（支持自定义风格参考图）；
-  - `agent`：委派独立剪辑 Agent 精做；
-  - 另支持为 IG/Meta/LinkedIn 生成纯英文杂志图文卡（`POST /api/publish/{id}/generate-covers`）
-- [ ] **F-24｜12 平台中英文案与话题适配**：国内 6 平台（抖音/小红书/B站/视频号/公众号）中文、海外 6 平台（YouTube/X/TikTok/IG/Threads/LinkedIn/Meta）按策略转写英文/图文/短帖，支持分平台微调与保存默认固定标签（`/api/publish/{id}/localize`、`/platform-copy`）
+  - `agent`：支持独立 **Agent 全权做封面**（`agent-*`，带 `📝 提示词` 一键查看/默认隐藏）及纯 Python PNG/JPEG/WEBP 宽高比自动分类入库；
+  - 所有封面与纯英文杂志图文卡均支持**点击放大全屏 Lightbox 预览**（适应窗口 / 100% / 150% / 200%、滚轮缩放、左右切图、快捷键 `Esc`/`←`/`→`、`POST /api/publish/{id}/generate-covers`）
+- [ ] **F-24｜12 平台中英文案与话题适配 + 三合一全权包装 + 内联编辑**：国内平台中文、海外平台按策略转写英文/图文/短帖；支持 **Agent 全权写各平台文案** 及顶部 **「一键三合一交给 Agent」**（统筹标题+封面+文案，`agent-*`）；卡片支持完整多行阅读与**宽幅内联展开编辑**（实时字数统计、保存默认固定标签并同步 `publish.json` 与 `final/上传/文案.txt`，`/api/publish/{id}/localize`、`/platform-copy`）
 - [ ] **F-25｜一键打开工程目录**：在打包页直接调用 Windows 资源管理器打开对应成片/上传文件夹（`POST /api/system/open-folder`）
 - [ ] **F-26｜专用 Chrome 自动填表发布（`#pub-confirm`）**：单平台或批量并行填表（已针对抖音/小红书/微信视频号/微信公众号实测修复可见元素定位、短标题与标签防截断、0 字节视频拦截、微信视频号自动取消定位为「不显示位置」），支持断点续传（Checkpoint）、流式等封面、自动处理浏览器弹窗；**严格停在最终发布按钮前并截图留档**，由人工确认点击发出（`/api/publish/{id}/fill`、`/fill-batch`、`/checkpoints`、`/screenshot/{pid}`）
 - [ ] **F-27｜官方平台 CLI 发布通道（可选）**：如已安装并授权 `douyin-open-cli`，优先走官方 CLI 通道并保留人工确认红线，否则平滑回退 Chrome CDP（`/api/publish/{id}/commit-cli`、`/api/cli-adapters`）
@@ -80,7 +80,7 @@
 
 - [ ] **F-37｜12 平台启停与登录体检（`#settings`）**：一键拉起专用 Chrome、打开全部登录页扫码、逐平台探活检测与按需启停海外平台（`/api/chrome/launch`、`/api/platforms/*`）
 - [ ] **F-38｜Cookie 导出 / 导入（跨电脑迁移）**：通过 CDP 导出/注入已解密 Cookies JSON，解决换电脑重扫烦恼（`/api/chrome/cookies/export`、`/import`）
-- [ ] **F-39｜全局 AI 引擎与独立剪辑 Agent 配置**：支持 `agy`（Antigravity）/ `gemini` / `claude` / `codex` / `gemini-api` / OpenAI 兼容 API / 自定义剪辑命令，并支持配置 Agent 全权剪辑默认提示词模板、可复用预设列表及 Orca / CLI 派发模式，支持一键连通性测试与原生目录选择器（`/api/settings`、`/api/ai/test`、`/api/system/pick-path`）
+- [ ] **F-39｜全局 AI 引擎、独立剪辑 Agent 与发布包装 Agent 配置**：支持 `agy`（Antigravity）/ `gemini` / `claude` / `codex` / `gemini-api` / OpenAI 兼容 API / 自定义剪辑命令；剪辑 Agent 与新增的 **「发布包装 Agent（`packAgent*`）」**（默认继承剪辑 Agent，支持单独覆盖）均内置默认折叠的提示词模板编辑器（4-Tab 管理标题/封面/文案/三合一）、可复用预设列表及 Orca / CLI 派发模式，支持 `#settings/cut-prompt` 与 `#settings/pack-prompt` 深链直达展开，支持一键连通性测试与原生目录选择器（`/api/settings`、`/api/ai/test`、`/api/system/pick-path`）
 - [ ] **F-40｜本地依赖体检与安装**：检测 FFmpeg、Whisper、`yt-dlp`、Node.js、Chrome 就绪状态与一键安装 Python 依赖（`/api/deps`、`/api/deps/install`）
 - [ ] **F-41｜MCP 一键接入与飞书通知**：一键写入 Antigravity / Claude Code / Codex / Cursor 的 MCP 配置；配置飞书群机器人 Webhook 并测试推送（`/api/mcp/*`、`/api/feishu/test`）
 - [ ] **F-42｜开机自启与守护进程日志**：检测/生成 Windows 启动目录脚本（开机静默自启），查看最近守护进程执行记录（`/api/daemon/install-launchd`）
@@ -93,9 +93,9 @@
 
 ## 八、外部 Agent MCP 联动（JSON-RPC 2.0 over stdio）
 
-- [ ] **F-47｜17 个标准 MCP Tools + 2 个 Resources**：接入 Antigravity / Claude Code / Codex / Cursor 后，支持对话驱动全流程：
+- [ ] **F-47｜19 个标准 MCP Tools + 2 个 Resources**：接入 Antigravity / Claude Code / Codex / Cursor 后，支持对话驱动全流程：
   - 状态与模板：`studio_get_status`、`studio_list_workflows`、`park-studio://status`、`park-studio://workflows`
-  - 生产流水线：`studio_start_item`、`studio_ingest_video`、`studio_apply_decisions`、`studio_produce_package`、`studio_get_cut_brief`、`studio_complete_agent_cut`、`studio_sync_editroom_export`、`studio_archive_item`
+  - 生产流水线：`studio_start_item`、`studio_ingest_video`、`studio_apply_decisions`、`studio_produce_package`、`studio_get_cut_brief`、`studio_complete_agent_cut`、`studio_get_publish_brief`、`studio_complete_agent_publish`、`studio_sync_editroom_export`、`studio_archive_item`
   - 发布与采数：`studio_prepare_publish`、`studio_commit_cli_publish`、`studio_mark_published`、`studio_collect_metrics`
   - 主动巡检与 CLI：`studio_get_inbox`、`studio_scan_proactive`、`studio_cli_adapters_status`
 

@@ -20,6 +20,55 @@ DEFAULT_CUT_AGENT_PROMPT = (
     "尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个风格出来"
 )
 
+DEFAULT_PACK_TITLES_PROMPT = (
+    "{{video_path}}    这是我的成片视频地址\n"
+    "当前暂定主题：{{title}}\n"
+    "口播逐字稿 / 稿件参考：{{script_path}}\n\n"
+    "我想让你帮我为这条视频起 6 个高点击率、彼此角度完全不同的备选标题（每条附带点击动机、观众为什么会点、以及配套的封面大字），"
+    "不要调用任何skill   完全用你自己的判断、你的审美、你对人性和短视频点击心理的理解来做   "
+    "做完后，请你出一份详细的标题策略与复现文档，把你这次的切入角度、标题句式、用词习惯、反差/钩子是怎么设计的、"
+    "封面大字是怎么和标题搭配的，尽量写得详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个标题水准"
+)
+
+DEFAULT_PACK_COVERS_PROMPT = (
+    "{{video_path}}    这是我的成片视频地址\n"
+    "当前主标题 / 封面大字：{{cover_headline}}\n"
+    "可选副标题 / 卖点标签：{{cover_subtitle}}\n"
+    "封面输出目录：{{upload_dir}}\n\n"
+    "我想让你帮我为这条视频设计并生成 3 个比例的高点击率封面（竖版 3:4/9:16、横版 4:3、16:9 横版），体现出你的审美   "
+    "不要调用任何skill   完全用你自己的能力   你的审美  你的构图与配色想法来做   "
+    "做好之后，请你出一份详细的封面设计文档，把你这次的选帧/人物处理逻辑、整体风格与配色、字体与排版比例、"
+    "花字/装饰元素位置、光影与细节处理，帮我整理成一份完整的文档，尽量写的详细一点   "
+    "你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套封面风格出来"
+)
+
+DEFAULT_PACK_COPY_PROMPT = (
+    "{{video_path}}    这是我的成片视频地址\n"
+    "当前主标题：{{title}}\n"
+    "口播逐字稿 / 稿件参考：{{script_path}}\n"
+    "当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n"
+    "我想让你帮我为上面每个平台写出真正原生的标题、正文/简介和话题标签（英文平台写成地道英文独立内容，绝不生硬机翻或让英文纯文字/图文帖去提看中文视频），"
+    "不要调用任何skill   完全用你自己的能力   你的语感和表达审美来做   "
+    "写完之后，请你出一份详细的分平台文案策略与复现文档，把你对每个平台的语气定位、开头钩子、段落结构、互动/引导话术、"
+    "话题标签选择规则整理成一份完整的文档，尽量写的详细一点   "
+    "你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套文案水准"
+)
+
+DEFAULT_PACK_ALL_PROMPT = (
+    "{{video_path}}    这是我的成片视频地址\n"
+    "当前暂定主题：{{title}}\n"
+    "口播逐字稿 / 稿件参考：{{script_path}}\n"
+    "封面大字参考：{{cover_headline}}  副标题参考：{{cover_subtitle}}\n"
+    "封面输出目录：{{upload_dir}}\n"
+    "当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n"
+    "我想让你把这条视频的发布包装三件事（① 6 个不同动机的备选标题 + ② 3 比例封面：3:4/9:16 竖、4:3 横、16:9 横 + ③ 上述各平台专属文案与标签）"
+    "整体统筹起来一次性做完，保持视觉与文案风格高度统一，体现出你的审美   "
+    "不要调用任何skill   完全用你自己的能力   你的审美  你的想法来做   "
+    "全部完成后，请你出一份详细的发布包装复现文档，把你的整体创意主线、标题方法、封面设计参数（配色/字体/排版/选帧）、"
+    "以及各平台文案规则整理成一份完整的文档，尽量写的详细一点   "
+    "你写完后  我会尝试用其他视频  看看能不能稳定的复现出整套包装风格"
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "owner": "Creator",
     "aiBackend": "gemini",          # gemini | claude | codex | api
@@ -33,6 +82,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cutAgentDispatchMode": "orca", # orca（优先在 Orca 开可见对话）| cli（直接调本机 Agent CLI 并持久化会话）
     "cutAgentOrcaAgent": "antigravity",  # Orca 启动的 Agent ID：antigravity | codex | dsh
     "cutAgentOrcaWorktree": "",     # 可选：指定 Orca worktree 选择器，留空自动按工程目录匹配
+    "packAgentBackend": "inherit_cut",        # inherit_cut | inherit | agy | gemini | claude | codex | custom
+    "packAgentModel": "",                     # 留空则跟随剪辑 Agent（或所选引擎默认）
+    "packAgentCmd": "",                       # 选 custom 时生效
+    "packAgentDispatchMode": "inherit_cut",   # inherit_cut | orca | cli
+    "packAgentOrcaAgent": "inherit_cut",      # inherit_cut | antigravity | codex | dsh
+    "packAgentOrcaWorktree": "",              # 留空跟随剪辑 Agent worktree 设置
+    "packTitlesPromptTemplate": DEFAULT_PACK_TITLES_PROMPT,
+    "packCoversPromptTemplate": DEFAULT_PACK_COVERS_PROMPT,
+    "packCopyPromptTemplate": DEFAULT_PACK_COPY_PROMPT,
+    "packAllPromptTemplate": DEFAULT_PACK_ALL_PROMPT,
+    "packPromptPresets": {"titles": [], "covers": [], "copy": [], "all": []},
     "editEngine": "auto",           # auto（中/重动效且 Editroom 在线时直连）| ffmpeg | editroom
     "editroomMcpUrl": "http://127.0.0.1:47920/mcp",
     "platformTransportMode": "cli_first",  # cli_first（官方 CLI 优先，未就绪自动回退 Chrome CDP）| cdp_only

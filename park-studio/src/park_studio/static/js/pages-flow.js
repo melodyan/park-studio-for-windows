@@ -2318,6 +2318,7 @@
   let cutPollTimer = null;
   let agentWatchTimer = null;
   let agentDraftOverride = null; // 用户在审核框手动微调过的提示词（按 video_path 缓存）
+  let agentPromptExpanded = false; // 默认隐藏大段剪辑提示词
   let agentDraftKey = '';
 
   const DEFAULT_AGENT_CUT_TPL = '{{video_path}}    这是我的视频地址  我想让你帮我剪一下这个视频  体现出你的审美  这个视频全权交给你做剪辑   不要调用任何skill   完全用你自己的能力   你的审美  你的想法   音效  音乐啊  也由你来制作   剪辑完毕后  请你出一份详细的剪辑文档  把你这次的剪辑手法，整体风格，素材贴片，花字摆放的位置，还有动画是怎么添加的、音乐是怎么选择的，帮我整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个风格出来';
@@ -2500,13 +2501,17 @@
               <b>2. 审核剪辑提示词（系统已自动填好，你只负责审核）</b>
               <span class="grow"></span>
               ${presets.length ? `<select id="agPresetSel" style="width:190px;font-size:12px"><option value="">使用设置默认模板</option>${presets.map((pr, idx) => `<option value="${idx}">${PS.esc(pr.name || `复现模板 ${idx + 1}`)}</option>`).join('')}</select>` : ''}
-              <a class="btn ghost s" href="#settings">去设置改模板 ⚙</a>
+              <button type="button" class="btn ghost s" id="agTogglePromptBtn" style="font-size:12px">${agentPromptExpanded ? '隐藏提示词' : `展开查看 / 微调（${String(autoFilledPrompt || '').replace(/\s/g, '').length} 字）`}</button>
+              <a class="btn ghost s" href="#settings/cut-prompt">去设置改模板 ⚙</a>
             </div>
-            <textarea id="agPromptIn" rows="8" style="font-size:13px;line-height:1.65" placeholder="选好原片路径后自动填充你的提示词模板">${PS.esc(autoFilledPrompt)}</textarea>
-            <details class="sub">
-              <summary style="cursor:pointer;font-size:12px">查看系统自动附加的「落盘与衔接约定」（仅约定输出路径与回调，绝不限制 Agent 审美或调用 Skill）</summary>
-              <pre class="codebox" style="margin-top:8px;font-size:11.5px;white-space:pre-wrap">${PS.esc(cp.agentCouplingFooter || `成片将约定输出到统一工程目录 final/上传/视频（全平台）.mp4，剪辑手法文档输出到 analysis/剪辑手法文档.md，完成后自动回调 Park Studio 入库发布台。`)}</pre>
-            </details>
+            ${agentPromptExpanded ? '' : `<div class="sub" style="font-size:12px;padding:7px 10px;border-radius:8px;background:var(--sunk)">提示词已自动填入当前原片路径（${String(autoFilledPrompt || '').replace(/\s/g, '').length} 字），可直接点下方「交给 Agent 全权剪辑」或展开微调。</div>`}
+            <div class="stack tight" ${agentPromptExpanded ? '' : 'hidden'}>
+              <textarea id="agPromptIn" rows="8" style="font-size:13px;line-height:1.65" placeholder="选好原片路径后自动填充你的提示词模板">${PS.esc(autoFilledPrompt)}</textarea>
+              <details class="sub">
+                <summary style="cursor:pointer;font-size:12px">查看系统自动附加的「落盘与衔接约定」（仅约定输出路径与回调，绝不限制 Agent 审美或调用 Skill）</summary>
+                <pre class="codebox" style="margin-top:8px;font-size:11.5px;white-space:pre-wrap">${PS.esc(cp.agentCouplingFooter || `成片将约定输出到统一工程目录 final/上传/视频（全平台）.mp4，剪辑手法文档输出到 analysis/剪辑手法文档.md，完成后自动回调 Park Studio 入库发布台。`)}</pre>
+              </details>
+            </div>
             <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
               <label class="sub" style="font-size:12px">派发方式：</label>
               <select id="agDispatchSel" style="width:240px;font-size:12.5px">
@@ -2599,19 +2604,6 @@
               <p class="sub m0" style="font-size:12.5px;line-height:1.6">在左侧选中你拍好的 <code>.mp4 / .mov</code>，系统会自动把视频路径填入你的剪辑提示词模板，你审核后一键派发给 Agent 即可。</p>
             </div>
           `}
-
-          ${cp.agentDocContent ? `
-            <div class="card stack tight">
-              <div class="row" style="flex-wrap:wrap;gap:8px">
-                <b style="font-size:13.5px">📄 Agent 详细剪辑手法文档（用于下条视频风格复现）</b>
-                <span class="grow"></span>
-                <button type="button" class="btn s" id="agCopyDocBtn">${PS.icon('copy', 'sm')}复制文档</button>
-                <button type="button" class="btn primary s" id="agSaveDocAsPresetBtn">存为复现提示词模板</button>
-              </div>
-              ${cp.agentDocPath ? `<div class="sub mono clip1" style="font-size:11px">${PS.esc(cp.agentDocPath)}</div>` : ''}
-              <div class="md-body" style="max-height:380px;overflow-y:auto;padding:12px 14px;background:var(--sunk);border-radius:9px;font-size:13px">${PS.md(cp.agentDocContent)}</div>
-            </div>
-          ` : ''}
 
           ${readyProjs.length ? `<div class="card stack tight">
             <div class="row"><b style="font-size:13.5px">快速从本地工程目录选一条视频</b><span class="sub clip1" style="font-size:11.5px">${PS.esc(PS.S.projects?.root || '')}</span></div>
@@ -3005,6 +2997,10 @@
       }
     });
     main.querySelector('#agPrepareBtn')?.addEventListener('click', prepareAgentMedia);
+    main.querySelector('#agTogglePromptBtn')?.addEventListener('click', () => {
+      agentPromptExpanded = !agentPromptExpanded;
+      PS.pages.cut();
+    });
     main.querySelector('#agPresetSel')?.addEventListener('change', refreshAgentPromptInBox);
     main.querySelector('#agPromptIn')?.addEventListener('input', e => { agentDraftOverride = e.currentTarget.value; });
     main.querySelector('#agCopyPromptBtn')?.addEventListener('click', async () => {
@@ -3153,23 +3149,6 @@
       if (cp.publishEpisodeId) PS.setActivePubEp(cp.publishEpisodeId);
       await PS.syncFromBackend();
       location.hash = '#pub-confirm';
-    });
-    main.querySelector('#agCopyDocBtn')?.addEventListener('click', () => {
-      if (cp.agentDocContent) {
-        navigator.clipboard?.writeText(cp.agentDocContent);
-        PS.toast('已复制 Agent 剪辑手法文档 ✓', 'good');
-      }
-    });
-    main.querySelector('#agSaveDocAsPresetBtn')?.addEventListener('click', async () => {
-      const name = window.prompt('给这套可复现风格模板起个名字：', `${cp.title || '视频'} · 风格复现版`);
-      if (!name || !name.trim()) return;
-      const presetPrompt = `{{video_path}}    这是我的新视频地址  请你完全复现下面这份剪辑手法文档中的整体风格、剪辑节奏、花字位置、动效和配乐思路来剪辑这条视频（不要调用任何skill，按文档里的细节稳定复现）：\n\n${cp.agentDocContent || ''}`;
-      const nextPresets = [...presets, { id: `preset_${Date.now()}`, name: name.trim(), prompt: presetPrompt }];
-      PS.S.settings.cutAgentPromptPresets = nextPresets;
-      await PS.api('PUT', '/api/settings', { cutAgentPromptPresets: nextPresets }).catch(() => {});
-      PS.save();
-      PS.toast(`已保存复现模板「${name.trim()}」，下条视频可在剪辑页下拉一键套用 ✓`, 'good');
-      PS.pages.cut();
     });
 
     // Step 1: 导入原片/SRT + 后台离线转写

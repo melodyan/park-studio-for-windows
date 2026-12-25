@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
 import sqlite3
+import struct
 from pathlib import Path
 from typing import Any
 
-from . import ai, cdp, config, db, platform_cli, platforms, projects
+from . import ai, cdp, config, db, events, platform_cli, platforms, projects
 
 UPLOAD_URLS: dict[str, str] = {
     "douyin": "https://creator.douyin.com/creator-micro/content/upload",
@@ -423,6 +426,12 @@ def export_copy_txt(pjson: dict[str, Any], vp: str = "") -> str:
         return str(pjson.get("copy_txt_path") or "")
 
 
+def invalidate_preflight_cache() -> None:
+    """清空预检缓存，确保新生成的封面或成片立刻反映最新状态。"""
+    with _PREFLIGHT_LOCK:
+        _PREFLIGHT_CACHE.clear()
+
+
 def pack_episode(
     conn: sqlite3.Connection,
     episode_id: int,
@@ -470,6 +479,7 @@ def pack_episode(
     out_file = ep_dir / "publish.json"
     out_file.write_text(json.dumps(pjson, ensure_ascii=False, indent=2), encoding="utf-8")
     db.log_event(conn, f"EP{ep['episode']}", "打包", "导出 publish.json", str(out_file))
+    invalidate_preflight_cache()
     updated = get_episode(conn, episode_id)
     assert updated is not None
     return {"ok": True, "path": str(out_file), "copyTxtPath": copy_txt, "episode": updated}
@@ -2098,3 +2108,1037 @@ def mark_platform(
     conn.commit()
     db.log_event(conn, f"EP{ep['episode']}", platforms.PLATFORM_SPECS[pid]["name"], "更新发布状态", f"{state} {url}".strip())
     return {"ok": True, "episode": get_episode(conn, episode_id)}
+
+
+# ==================== Agent 优先的发布包装工作流（标题 / 封面 / 分平台文案 / 三合一） ====================
+
+PACK_AGENT_KINDS: tuple[str, ...] = ("titles", "covers", "copy", "all")
+
+COVER_V_NAME = "竖封面（抖音、视频号）.png"
+COVER_H_NAME = "横封面（抖音、小红书）.png"
+COVER_169_NAME = "16比9封面（B站、YouTube）.png"
+EN_CARD_NAME = "英文图文卡（IG、Meta、LinkedIn）.png"
+
+PACK_KIND_META: dict[str, dict[str, str]] = {
+    "titles": {
+        "label": "选标题",
+        "cfg_key": "packTitlesPromptTemplate",
+        "default_tpl": config.DEFAULT_PACK_TITLES_PROMPT,
+        "result_name": "agent-titles.json",
+        "doc_name": "标题策略文档.md",
+        "brief_name": "agent-titles-brief.json",
+        "prompt_name": "agent-titles-prompt.md",
+        "rev_name": "agent-titles-revision.md",
+        "task_hint": "完成 6 个备选标题策划、输出标题策略复现文档，并落盘回调 Melody Studio",
+    },
+    "covers": {
+        "label": "封面工坊",
+        "cfg_key": "packCoversPromptTemplate",
+        "default_tpl": config.DEFAULT_PACK_COVERS_PROMPT,
+        "result_name": "agent-covers.json",
+        "doc_name": "封面设计文档.md",
+        "brief_name": "agent-covers-brief.json",
+        "prompt_name": "agent-covers-prompt.md",
+        "rev_name": "agent-covers-revision.md",
+        "task_hint": "完成 3 比例封面设计与出图、输出封面设计复现文档，并落盘回调 Melody Studio",
+    },
+    "copy": {
+        "label": "分平台文案",
+        "cfg_key": "packCopyPromptTemplate",
+        "default_tpl": config.DEFAULT_PACK_COPY_PROMPT,
+        "result_name": "agent-copy.json",
+        "doc_name": "文案策略文档.md",
+        "brief_name": "agent-copy-brief.json",
+        "prompt_name": "agent-copy-prompt.md",
+        "rev_name": "agent-copy-revision.md",
+        "task_hint": "完成各平台原生文案与标签撰写、输出文案策略复现文档，并落盘回调 Melody Studio",
+    },
+    "all": {
+        "label": "标题+封面+文案三合一",
+        "cfg_key": "packAllPromptTemplate",
+        "default_tpl": config.DEFAULT_PACK_ALL_PROMPT,
+        "result_name": "agent-pack-all.json",
+        "doc_name": "发布包装复现文档.md",
+        "brief_name": "agent-all-brief.json",
+        "prompt_name": "agent-all-prompt.md",
+        "rev_name": "agent-all-revision.md",
+        "task_hint": "一次性完成 6 个备选标题、3 比例封面、分平台文案撰写与复现文档，并落盘回调 Melody Studio",
+    },
+}
+
+_COVER_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _validate_pack_kind(kind: str) -> str:
+    k = str(kind or "").strip().lower()
+    if k not in PACK_AGENT_KINDS:
+        raise ValueError(f"不支持的发布包装任务类型：{kind}（可选：{', '.join(PACK_AGENT_KINDS)}）")
+    return k
+
+
+def _resolve_pack_ep_dir(conn: sqlite3.Connection, ep: dict[str, Any], cfg: dict[str, Any]) -> tuple[Path, Path]:
+    """定位或创建期次工程目录与 final/上传/ 目录。"""
+    pj = ep.get("publishJson") or {}
+    folder_raw = str(pj.get("folder") or "").strip()
+    ep_dir: Path | None = None
+    if folder_raw:
+        cand = Path(folder_raw).expanduser()
+        if cand.is_dir():
+            ep_dir = cand.resolve()
+    if ep_dir is None:
+        vp_raw = str(ep.get("videoPath") or "").strip()
+        if vp_raw:
+            vp = Path(vp_raw).expanduser()
+            if vp.parent.name == "上传" and vp.parent.parent.name == "final":
+                ep_dir = vp.parent.parent.parent.resolve()
+    if ep_dir is None:
+        ep_dir = projects.scaffold_episode_dir(ep.get("title") or f"EP{ep.get('episode', 1)}", cfg=cfg).resolve()
+    upload_dir = ep_dir / "final" / "上传"
+    (ep_dir / "analysis").mkdir(parents=True, exist_ok=True)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    return ep_dir, upload_dir
+
+
+def _build_enabled_platforms_spec(conn: sqlite3.Connection, cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """收集当前已启用平台的语言 × 载体策略、风格说明与默认标签。"""
+    ps = platforms.get_platform_status_map(conn)
+    enabled = [pid for pid in platforms.PLAT_ORDER if not ps.get(pid, {}).get("disabled")]
+    if not enabled:
+        enabled = ["douyin", "xhs", "channels", "wechat"]
+    def_tags_cfg = cfg.get("defaultPlatformTags") if isinstance(cfg.get("defaultPlatformTags"), dict) else {}
+    specs: list[dict[str, Any]] = []
+    lines: list[str] = []
+    for pid in enabled:
+        pmeta = platforms.PLATFORM_SPECS.get(pid, {})
+        name = str(pmeta.get("name") or pid)
+        strat = platform_strategy_for(pid, cfg)
+        prof = PLATFORM_LOCALIZE_PROFILES.get(pid, {"style": "自然创作者口吻"})
+        d_tags = [str(t).lstrip("#").strip() for t in (def_tags_cfg.get(pid) or []) if str(t).strip()]
+        specs.append({
+            "id": pid,
+            "name": name,
+            "lang": strat["lang"],
+            "format": strat["format"],
+            "style": prof.get("style", ""),
+            "defaultTags": d_tags,
+        })
+        lang_lab = "EN 英文（地道独立创作，绝不出现中文）" if strat["lang"] == "en" else ("中英双语" if strat["lang"] == "bilingual" else "ZH 简体中文")
+        fmt_lab = "视频（配标题+简介）" if strat["format"] == "video" else ("独立图文帖（不传中文口播视频）" if strat["format"] == "image_text" else "独立纯文字帖（不传视频）")
+        tag_note = f"；默认固定标签：{', '.join('#' + t for t in d_tags)}" if d_tags else ""
+        lines.append(f"- {pid}（{name}）：语言={lang_lab}；载体={fmt_lab}；要求={prof.get('style', '')}{tag_note}")
+    return specs, "\n".join(lines)
+
+
+def _probe_image_dims(path: Path) -> tuple[int, int]:
+    """纯 Python 轻量读取 PNG / JPEG / WEBP 图片宽高，零 PIL 依赖。"""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(32)
+            # PNG
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                w, h = struct.unpack(">II", head[16:24])
+                return int(w), int(h)
+            # WEBP
+            if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                chunk = head[12:16]
+                if chunk == b"VP8X" and len(head) >= 30:
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return w, h
+                if chunk == b"VP8L" and len(head) >= 25:
+                    b0, b1, b2, b3 = head[21], head[22], head[23], head[24]
+                    w = 1 + (((b1 & 0x3F) << 8) | b0)
+                    h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                    return w, h
+                if chunk == b"VP8 " and len(head) >= 30:
+                    w = int.from_bytes(head[26:28], "little") & 0x3FFF
+                    h = int.from_bytes(head[28:30], "little") & 0x3FFF
+                    return w, h
+            # JPEG
+            if len(head) >= 2 and head[:2] == b"\xff\xd8":
+                fh.seek(2)
+                while True:
+                    marker_b = fh.read(1)
+                    if not marker_b:
+                        break
+                    if marker_b != b"\xff":
+                        continue
+                    while marker_b == b"\xff":
+                        marker_b = fh.read(1)
+                        if not marker_b:
+                            return 0, 0
+                    m = marker_b[0]
+                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+                        continue
+                    len_b = fh.read(2)
+                    if len(len_b) < 2:
+                        break
+                    seg_len = struct.unpack(">H", len_b)[0]
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = fh.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return int(w), int(h)
+                        break
+                    if seg_len < 2:
+                        break
+                    fh.seek(seg_len - 2, 1)
+    except OSError:
+        return 0, 0
+    return 0, 0
+
+
+def _classify_cover_images(paths: list[Path]) -> dict[str, str]:
+    """按精确文件名 → 关键词 → 宽高比，将图片自动归类为 cover_v / cover_h / cover_169 / en_card。"""
+    out: dict[str, str] = {}
+    exact_map = {
+        Path(COVER_V_NAME).stem: "cover_v",
+        Path(COVER_H_NAME).stem: "cover_h",
+        Path(COVER_169_NAME).stem: "cover_169",
+        Path(EN_CARD_NAME).stem: "en_card",
+    }
+    remaining: list[Path] = []
+    # 1. 精确文件名优先
+    for p in paths:
+        slot = exact_map.get(p.stem)
+        if slot and slot not in out:
+            out[slot] = str(p)
+        else:
+            remaining.append(p)
+    # 2. 关键词匹配
+    still: list[Path] = []
+    for p in remaining:
+        s = p.stem.lower()
+        slot = ""
+        if any(k in s for k in ("en_card", "en-card", "english", "英文图文卡", "英文卡")):
+            slot = "en_card"
+        elif any(k in s for k in ("16x9", "16_9", "16-9", "16比9", "169", "youtube", "b站")):
+            slot = "cover_169"
+        elif any(k in s for k in ("竖", "3x4", "3_4", "3-4", "9x16", "9_16", "9-16", "vertical", "portrait", "cover_v", "cover-v")):
+            slot = "cover_v"
+        elif any(k in s for k in ("横", "4x3", "4_3", "4-3", "horizontal", "landscape", "cover_h", "cover-h")):
+            slot = "cover_h"
+        if slot and slot not in out:
+            out[slot] = str(p)
+        else:
+            still.append(p)
+    # 3. 宽高比兜底
+    for p in still:
+        w, h = _probe_image_dims(p)
+        if w <= 0 or h <= 0:
+            continue
+        ratio = w / h
+        if h > w and "cover_v" not in out:
+            out["cover_v"] = str(p)
+        elif ratio >= 1.55 and "cover_169" not in out:
+            out["cover_169"] = str(p)
+        elif 1.05 <= ratio < 1.55 and "cover_h" not in out:
+            out["cover_h"] = str(p)
+    return out
+
+
+def render_agent_pack_prompt(template: str, *, kind: str, **vars_map: str) -> str:
+    """将用户可配置的发布包装提示词模板渲染为具体可执行提示词。"""
+    k = _validate_pack_kind(kind)
+    out = (template or "").strip() or PACK_KIND_META[k]["default_tpl"]
+    repl: dict[str, str] = {}
+    for key, val in vars_map.items():
+        s = str(val or "").strip()
+        repl[f"{{{{{key}}}}}"] = s
+        repl[f"${{{key}}}"] = s
+    for ph, val in repl.items():
+        out = out.replace(ph, val)
+    return out
+
+
+def build_agent_pack_coupling_footer(
+    *,
+    episode_id: int,
+    kind: str,
+    ep_dir: Path,
+    upload_dir: Path,
+    result_path: Path,
+    doc_path: Path,
+    platform_specs: list[dict[str, Any]],
+    api_base: str = "http://127.0.0.1:8792",
+) -> str:
+    """生成落盘与回调约定尾注（仅约定输出路径与格式，绝不限制 Agent 审美、创意或调用任何 Skill）。"""
+    k = _validate_pack_kind(kind)
+    cb_url = f"{api_base.rstrip('/')}/api/publish/{episode_id}/agent-complete"
+    pids = [p["id"] for p in platform_specs]
+    pids_hint = ", ".join(pids) if pids else "douyin, xhs, channels, wechat"
+    lines = [
+        "【Melody Studio 工作台落盘与衔接约定（仅约定输出路径与回调，绝不限制你的审美、创意或调用任何 Skill）】",
+    ]
+    if k in ("titles", "all"):
+        if k == "titles":
+            lines.append(f"1. 标题结果 JSON 落盘路径：{result_path}")
+        else:
+            lines.append(f"1. 三合一结果 JSON 落盘路径：{result_path}（也可同时分别输出到 analysis/agent-titles.json、analysis/agent-covers.json、analysis/agent-copy.json）")
+        lines.append(
+            "   标题 JSON 字段格式："
+            '{"candidates":[{"motive":"反差感","title":"<=26字高点击标题","reason":"为什么会点","cover_text":"<=14字封面大字"}],'
+            '"description":"100-180字通用简介","tags":["话题1","话题2"],"doc_path":"' + str(doc_path) + '","summary":"一句话总结"}'
+        )
+    if k in ("covers", "all"):
+        step_idx = 2 if k == "all" else 1
+        lines.append(f"{step_idx}. 三比例封面请保存到：{upload_dir}")
+        lines.append(f"   - 竖封面（3:4 或 9:16）：{upload_dir / COVER_V_NAME}")
+        lines.append(f"   - 横封面（4:3）：{upload_dir / COVER_H_NAME}")
+        lines.append(f"   - 16:9 横封面：{upload_dir / COVER_169_NAME}")
+        if k == "covers":
+            lines.append(
+                f"   可选回执 JSON：{result_path} -> "
+                '{"cover_v_path":"...","cover_h_path":"...","cover_169_path":"...","doc_path":"' + str(doc_path) + '","summary":"一句话总结"}'
+            )
+    if k in ("copy", "all"):
+        step_idx = 3 if k == "all" else 1
+        lines.append(f"{step_idx}. 分平台文案 JSON {'（包含在 result JSON 的 platforms 字段中）' if k == 'all' else f'落盘路径：{result_path}'}")
+        lines.append(f"   请覆盖当前已启用平台（{pids_hint}），格式："
+                     '{"platforms":{"douyin":{"title":"...","description":"...","tags":["..."],"lang":"zh","format":"video"}},'
+                     '"doc_path":"' + str(doc_path) + '","summary":"一句话总结"}')
+    doc_step = 4 if k == "all" else 2
+    lines.append(f"{doc_step}. 详细复现文档（Markdown）落盘路径：{doc_path}")
+    lines.append(
+        f"{doc_step + 1}. 完成后可调用 POST {cb_url}（JSON 体含 {{\"kind\":\"{k}\"}}），"
+        "或调用 MCP 工具 studio_complete_agent_publish；直接落盘文件后 Melody Studio 也会自动检测并入库！"
+    )
+    return "\n".join(lines)
+
+
+def _write_pack_context_md(
+    ep_dir: Path,
+    *,
+    ep: dict[str, Any],
+    transcript: str,
+    platforms_summary: str,
+    cover_headline: str,
+    cover_subtitle: str,
+) -> Path:
+    ctx_path = ep_dir / "analysis" / "口播原文与背景.md"
+    pj = ep.get("publishJson") or {}
+    parts = [
+        f"# EP{ep['episode']} · {pj.get('title') or ep.get('title') or ''}",
+        "",
+        f"- 视频成片：{ep.get('videoPath') or '（暂无本地成片）'}",
+        f"- 当前主标题：{pj.get('title') or ep.get('title') or ''}",
+        f"- 当前封面大字：{cover_headline or '（未定）'}",
+    ]
+    if cover_subtitle:
+        parts.append(f"- 副标题参考：{cover_subtitle}")
+    parts.extend([
+        "",
+        "## 已启用平台及语言/载体策略",
+        platforms_summary or "（暂无）",
+        "",
+        "## 口播逐字稿 / 稿件正文",
+        transcript.strip() or "（暂无正文，请结合成片视频自行转写理解）",
+        "",
+    ])
+    ctx_path.write_text("\n".join(parts), encoding="utf-8")
+    return ctx_path
+
+
+def _plain_srt_if_exists(ep_dir: Path) -> str:
+    for cand in (ep_dir / "subtitles" / "final.srt", ep_dir / "subtitles" / "source.srt"):
+        if cand.is_file():
+            try:
+                raw = cand.read_text(encoding="utf-8", errors="replace")
+                lines = [
+                    ln.strip()
+                    for ln in raw.splitlines()
+                    if ln.strip() and not ln.strip().isdigit() and "-->" not in ln
+                ]
+                if lines:
+                    return "\n".join(lines)[:6000]
+            except OSError:
+                pass
+    outline = ep_dir / "拍摄提纲.md"
+    if outline.is_file():
+        try:
+            return outline.read_text(encoding="utf-8", errors="replace").strip()[:6000]
+        except OSError:
+            pass
+    return ""
+
+
+def update_agent_pack_state(
+    conn: sqlite3.Connection,
+    episode_id: int,
+    kind: str,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """原子更新 publish_episodes.publish_json['agent_pack'][kind] 的会话元数据，不产生多余打包日志。"""
+    k = _validate_pack_kind(kind)
+    row = conn.execute("SELECT publish_json FROM publish_episodes WHERE id=?", (episode_id,)).fetchone()
+    if not row:
+        raise ValueError("找不到该发布期次")
+    pj = json.loads(row["publish_json"] or "{}")
+    ap = dict(pj.get("agent_pack") or {}) if isinstance(pj.get("agent_pack"), dict) else {}
+    cur = dict(ap.get(k) or {}) if isinstance(ap.get(k), dict) else {}
+    cur.update(patch)
+    ap[k] = cur
+    pj["agent_pack"] = ap
+    conn.execute(
+        "UPDATE publish_episodes SET publish_json=?, updated_at=? WHERE id=?",
+        (json.dumps(pj, ensure_ascii=False), db.now_iso(), episode_id),
+    )
+    conn.commit()
+    ep = get_episode(conn, episode_id)
+    assert ep is not None
+    return ep
+
+
+def prepare_agent_pack_workspace(
+    conn: sqlite3.Connection,
+    *,
+    episode_id: int,
+    kind: str,
+    prompt_text: str = "",
+    include_coupling_footer: bool = True,
+    headline: str = "",
+    subtitle: str = "",
+    cfg: dict[str, Any] | None = None,
+    api_base: str = "http://127.0.0.1:8792",
+) -> dict[str, Any]:
+    """秒级打包发布包装 Agent 工作区：写入背景原文、渲染提示词模板、附加落盘与回调约定并落盘 brief/prompt。"""
+    k = _validate_pack_kind(kind)
+    meta = PACK_KIND_META[k]
+    cfg = cfg or config.load_config()
+    ep = get_episode(conn, episode_id)
+    if not ep:
+        raise ValueError("找不到该发布期次")
+
+    pj = dict(ep.get("publishJson") or {})
+    ep_dir, upload_dir = _resolve_pack_ep_dir(conn, ep, cfg)
+    ep_title = str(pj.get("title") or ep.get("title") or f"EP{ep['episode']}").strip()
+    video_path = str(ep.get("videoPath") or "").strip()
+    cover_headline = (headline or str(pj.get("cover_headline") or "") or ep_title).strip()
+    cover_subtitle = (subtitle or "").strip()
+
+    plat_specs, plat_summary = _build_enabled_platforms_spec(conn, cfg)
+    transcript = _resolve_episode_transcript(conn, ep)
+    if len(transcript) < 30:
+        extra_tr = _plain_srt_if_exists(ep_dir)
+        if len(extra_tr) > len(transcript):
+            transcript = extra_tr
+
+    script_path = _write_pack_context_md(
+        ep_dir,
+        ep=ep,
+        transcript=transcript,
+        platforms_summary=plat_summary,
+        cover_headline=cover_headline,
+        cover_subtitle=cover_subtitle,
+    )
+
+    result_path = ep_dir / "analysis" / meta["result_name"]
+    doc_path = ep_dir / "analysis" / meta["doc_name"]
+    brief_path = ep_dir / "analysis" / meta["brief_name"]
+    prompt_path = ep_dir / "analysis" / meta["prompt_name"]
+
+    base_tpl = (prompt_text or "").strip() or str(cfg.get(meta["cfg_key"]) or meta["default_tpl"])
+    user_prompt = render_agent_pack_prompt(
+        base_tpl,
+        kind=k,
+        video_path=video_path or "（暂无本地成片路径，请结合口播原文创作）",
+        script_path=str(script_path),
+        title=ep_title,
+        cover_headline=cover_headline,
+        cover_subtitle=cover_subtitle or "无",
+        platforms_summary=plat_summary,
+        upload_dir=str(upload_dir),
+        cover_v_path=str(upload_dir / COVER_V_NAME),
+        cover_h_path=str(upload_dir / COVER_H_NAME),
+        cover_169_path=str(upload_dir / COVER_169_NAME),
+        output_path=str(result_path),
+        doc_path=str(doc_path),
+        ep_dir=str(ep_dir),
+    )
+
+    footer = build_agent_pack_coupling_footer(
+        episode_id=episode_id,
+        kind=k,
+        ep_dir=ep_dir,
+        upload_dir=upload_dir,
+        result_path=result_path,
+        doc_path=doc_path,
+        platform_specs=plat_specs,
+        api_base=api_base,
+    )
+    already_contract = "Melody Studio 工作台落盘与衔接约定" in user_prompt or (k != "covers" and str(result_path) in user_prompt)
+    full_prompt = f"{user_prompt}\n\n{footer}" if (include_coupling_footer and not already_contract) else user_prompt
+
+    brief_payload = {
+        "schema": "melody-studio/agent-publish-brief/v1",
+        "episode_id": episode_id,
+        "episode": int(ep["episode"]),
+        "kind": k,
+        "kind_label": meta["label"],
+        "title": ep_title,
+        "cover_headline": cover_headline,
+        "cover_subtitle": cover_subtitle,
+        "video_path": video_path,
+        "script_path": str(script_path),
+        "ep_dir": str(ep_dir),
+        "upload_dir": str(upload_dir),
+        "result_path": str(result_path),
+        "doc_path": str(doc_path),
+        "cover_targets": {
+            "cover_v": str(upload_dir / COVER_V_NAME),
+            "cover_h": str(upload_dir / COVER_H_NAME),
+            "cover_169": str(upload_dir / COVER_169_NAME),
+        },
+        "platforms": plat_specs,
+        "platforms_summary": plat_summary,
+        "callback_url": f"{api_base.rstrip('/')}/api/publish/{episode_id}/agent-complete",
+        "user_prompt": user_prompt,
+        "full_prompt": full_prompt,
+        "created_at": db.now_iso(),
+    }
+    brief_path.write_text(json.dumps(brief_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    prompt_path.write_text(full_prompt, encoding="utf-8")
+
+    # 保存 folder 与当前 kind 草稿（保留既有会话状态）
+    if not pj.get("folder"):
+        pj["folder"] = str(ep_dir)
+    ap = dict(pj.get("agent_pack") or {}) if isinstance(pj.get("agent_pack"), dict) else {}
+    prev_state = dict(ap.get(k) or {}) if isinstance(ap.get(k), dict) else {}
+    prev_state.update({
+        "kind": k,
+        "epDir": str(ep_dir),
+        "briefPath": str(brief_path),
+        "promptPath": str(prompt_path),
+        "targetOutputPath": str(result_path),
+        "targetDocPath": str(doc_path),
+        "promptDraft": user_prompt,
+        "couplingFooter": footer,
+        "status": prev_state.get("status") or "idle",
+    })
+    ap[k] = prev_state
+    pj["agent_pack"] = ap
+    conn.execute(
+        "UPDATE publish_episodes SET publish_json=?, updated_at=? WHERE id=?",
+        (json.dumps(pj, ensure_ascii=False), db.now_iso(), episode_id),
+    )
+    conn.commit()
+
+    return {
+        "episodeId": episode_id,
+        "episode": int(ep["episode"]),
+        "kind": k,
+        "kindLabel": meta["label"],
+        "title": ep_title,
+        "coverHeadline": cover_headline,
+        "coverSubtitle": cover_subtitle,
+        "videoPath": video_path,
+        "scriptPath": str(script_path),
+        "epDir": str(ep_dir),
+        "uploadDir": str(upload_dir),
+        "outputPath": str(result_path),
+        "docPath": str(doc_path),
+        "briefPath": str(brief_path),
+        "promptPath": str(prompt_path),
+        "coverVTarget": str(upload_dir / COVER_V_NAME),
+        "coverHTarget": str(upload_dir / COVER_H_NAME),
+        "cover169Target": str(upload_dir / COVER_169_NAME),
+        "platforms": plat_specs,
+        "platformsSummary": plat_summary,
+        "userPrompt": user_prompt,
+        "couplingFooter": footer,
+        "fullPrompt": full_prompt,
+        "brief": brief_payload,
+    }
+
+
+def _read_json_if_valid(path: Path) -> dict[str, Any]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_copy_platforms(data: dict[str, Any]) -> dict[str, Any]:
+    """从回执 JSON 中提取合法平台文案字典（支持 platforms 子对象或顶层平台 key）。"""
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get("platforms"), dict):
+        return {
+            str(k).strip().lower(): v
+            for k, v in data["platforms"].items()
+            if str(k).strip().lower() in platforms.PLATFORM_SPECS and isinstance(v, dict)
+        }
+    return {
+        str(k).strip().lower(): v
+        for k, v in data.items()
+        if str(k).strip().lower() in platforms.PLATFORM_SPECS and isinstance(v, dict)
+    }
+
+
+def find_agent_pack_outputs(
+    ep_dir: Path,
+    *,
+    kind: str,
+    dispatched_at: float = 0.0,
+    allow_fresh: bool = False,
+) -> dict[str, Any]:
+    """扫描工程目录检测发布包装 Agent 产出的 JSON、3 比例封面与复现文档。"""
+    k = _validate_pack_kind(kind)
+    meta = PACK_KIND_META[k]
+    folder = Path(ep_dir).expanduser()
+    empty = {
+        "ready": False,
+        "writing": False,
+        "resultPath": "",
+        "docPath": "",
+        "titlesData": {},
+        "covers": {},
+        "copyData": {},
+        "rawResult": {},
+    }
+    if not folder.is_dir():
+        return empty
+
+    min_mtime = 0.0 if allow_fresh else max(0.0, float(dispatched_at or 0.0) - 2.0)
+
+    def _is_fresh(p: Path, min_bytes: int = 2) -> bool:
+        try:
+            st = p.stat()
+            return p.is_file() and st.st_size >= min_bytes and (min_mtime <= 0 or st.st_mtime >= min_mtime)
+        except OSError:
+            return False
+
+    def _is_writing(p: Path) -> bool:
+        if allow_fresh:
+            return False
+        try:
+            return (time.time() - p.stat().st_mtime) < 1.5
+        except OSError:
+            return False
+
+    analysis_dir = folder / "analysis"
+    upload_dir = folder / "final" / "上传"
+
+    # 1. 查找回执 JSON
+    result_file = analysis_dir / meta["result_name"]
+    raw_result: dict[str, Any] = {}
+    result_path = ""
+    if _is_fresh(result_file, 2):
+        raw_result = _read_json_if_valid(result_file)
+        if raw_result:
+            result_path = str(result_file)
+
+    # 2. 查找复现文档 (.md)
+    doc_cand: Path | None = None
+    explicit_doc = str(raw_result.get("doc_path") or "").strip()
+    if explicit_doc:
+        dp = Path(explicit_doc).expanduser()
+        if _is_fresh(dp, 10):
+            doc_cand = dp
+    if doc_cand is None:
+        exp_doc = analysis_dir / meta["doc_name"]
+        if _is_fresh(exp_doc, 10):
+            doc_cand = exp_doc
+    if doc_cand is None and analysis_dir.is_dir():
+        ignore_exact = {"口播原文与背景.md", "拍摄提纲.md", "剪辑手法文档.md"}
+        md_list: list[Path] = []
+        for p in analysis_dir.iterdir():
+            if not _is_fresh(p, 10) or p.suffix.lower() != ".md":
+                continue
+            if p.name in ignore_exact or p.name.endswith("-prompt.md") or p.name.endswith("-revision.md"):
+                continue
+            md_list.append(p)
+        if md_list:
+            md_list.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            doc_cand = md_list[0]
+    doc_path = str(doc_cand) if doc_cand else ""
+
+    # 3. 收集标题 / 封面 / 文案三类输出
+    titles_data: dict[str, Any] = {}
+    if k in ("titles", "all"):
+        src_t = raw_result if isinstance(raw_result.get("candidates"), list) else {}
+        if not src_t:
+            t_file = analysis_dir / PACK_KIND_META["titles"]["result_name"]
+            if _is_fresh(t_file, 2):
+                cand_t = _read_json_if_valid(t_file)
+                if isinstance(cand_t.get("candidates"), list) and cand_t["candidates"]:
+                    src_t = cand_t
+                    if not result_path:
+                        result_path = str(t_file)
+        if src_t:
+            titles_data = src_t
+
+    covers_found: dict[str, str] = {}
+    cover_paths_objs: list[Path] = []
+    if k in ("covers", "all"):
+        cov_manifest: dict[str, Any] = raw_result if k == "covers" else (
+            raw_result.get("covers") if isinstance(raw_result.get("covers"), dict) else raw_result
+        )
+        if not any(cov_manifest.get(ck) for ck in ("cover_v_path", "cover_h_path", "cover_169_path", "cover_v", "cover_h", "cover_169")):
+            c_file = analysis_dir / PACK_KIND_META["covers"]["result_name"]
+            if _is_fresh(c_file, 2):
+                parsed_c = _read_json_if_valid(c_file)
+                if parsed_c:
+                    cov_manifest = parsed_c
+                    if not result_path:
+                        result_path = str(c_file)
+        for slot, keys in (
+            ("cover_v", ("cover_v_path", "cover_v")),
+            ("cover_h", ("cover_h_path", "cover_h")),
+            ("cover_169", ("cover_169_path", "cover_169")),
+            ("en_card", ("en_card_path", "en_card")),
+        ):
+            for ck in keys:
+                val = str(cov_manifest.get(ck) or "").strip()
+                if val:
+                    p = Path(val).expanduser()
+                    if p.is_file() and p.stat().st_size > 100 and (allow_fresh or min_mtime <= 0 or p.stat().st_mtime >= min_mtime):
+                        covers_found[slot] = str(p)
+                        cover_paths_objs.append(p)
+                        break
+        # 补充扫描 final/上传/ 中的新图片
+        if upload_dir.is_dir():
+            fresh_imgs: list[Path] = []
+            for p in upload_dir.iterdir():
+                if not p.is_file() or p.name.startswith(".") or p.name.startswith("_keyframe_ref"):
+                    continue
+                if p.suffix.lower() not in _COVER_IMG_EXTS:
+                    continue
+                if _is_fresh(p, 100):
+                    fresh_imgs.append(p)
+            fresh_imgs.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            classified = _classify_cover_images(fresh_imgs)
+            for slot, fp in classified.items():
+                if slot not in covers_found:
+                    covers_found[slot] = fp
+                    cover_paths_objs.append(Path(fp))
+
+    copy_data: dict[str, Any] = {}
+    if k in ("copy", "all"):
+        plats_in = _extract_copy_platforms(raw_result)
+        if not plats_in:
+            cp_file = analysis_dir / PACK_KIND_META["copy"]["result_name"]
+            if _is_fresh(cp_file, 2):
+                parsed_cp = _read_json_if_valid(cp_file)
+                plats_in = _extract_copy_platforms(parsed_cp)
+                if plats_in and not result_path:
+                    result_path = str(cp_file)
+        if plats_in:
+            copy_data = {"platforms": plats_in}
+
+    # 4. 判定 ready / writing
+    any_writing = any(_is_writing(p) for p in cover_paths_objs)
+    if result_path and _is_writing(Path(result_path)):
+        any_writing = True
+
+    ready = False
+    writing = any_writing
+    if k == "titles":
+        if titles_data.get("candidates") and not any_writing:
+            ready = True
+    elif k == "covers":
+        cov_manifest_fresh = _is_fresh(analysis_dir / PACK_KIND_META["covers"]["result_name"], 2) and bool(
+            _read_json_if_valid(analysis_dir / PACK_KIND_META["covers"]["result_name"])
+        )
+        n_cov = sum(1 for slot in ("cover_v", "cover_h", "cover_169") if covers_found.get(slot))
+        if cov_manifest_fresh and covers_found and not any_writing:
+            ready = True
+        elif n_cov >= 3 and not any_writing:
+            ready = True
+        elif n_cov >= 1:
+            newest_age = min((time.time() - p.stat().st_mtime) for p in cover_paths_objs if p.is_file()) if cover_paths_objs else 0.0
+            if allow_fresh or (doc_cand is not None and not any_writing) or (newest_age >= 4.0 and not any_writing):
+                ready = True
+            else:
+                writing = True
+                ready = False
+    elif k == "copy":
+        if copy_data.get("platforms") and not any_writing:
+            ready = True
+    else:  # all
+        has_t = bool(titles_data.get("candidates"))
+        has_c = bool(covers_found)
+        has_p = bool(copy_data.get("platforms"))
+        all_manifest_fresh = _is_fresh(analysis_dir / PACK_KIND_META["all"]["result_name"], 2) and bool(
+            _read_json_if_valid(analysis_dir / PACK_KIND_META["all"]["result_name"])
+        )
+        if all_manifest_fresh and (has_t or has_c or has_p) and not any_writing:
+            ready = True
+        elif has_t and has_c and has_p and not any_writing:
+            ready = True
+        elif allow_fresh and (has_t or has_c or has_p):
+            ready = True
+        elif has_t or has_c or has_p:
+            writing = True
+            ready = False
+
+    return {
+        "ready": ready,
+        "writing": writing,
+        "resultPath": result_path,
+        "docPath": doc_path,
+        "titlesData": titles_data,
+        "covers": covers_found,
+        "copyData": copy_data,
+        "rawResult": raw_result,
+    }
+
+
+def _copy_cover_to_upload(src_path: Path, upload_dir: Path, canonical_png_name: str) -> str:
+    """将外部生成的封面安全复制到 final/上传/，保留真实扩展名（绝不把 jpg/webp 伪装成 png）。"""
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    ext = src_path.suffix.lower() or ".png"
+    target_name = canonical_png_name if ext == ".png" else f"{Path(canonical_png_name).stem}{ext}"
+    dst = upload_dir / target_name
+    try:
+        if src_path.resolve() == dst.resolve():
+            return str(dst.resolve())
+        shutil.copy2(src_path, dst)
+        return str(dst.resolve())
+    except OSError:
+        return str(src_path.resolve())
+
+
+def complete_agent_pack(
+    conn: sqlite3.Connection,
+    *,
+    episode_id: int,
+    kind: str,
+    result_path: str = "",
+    doc_path: str = "",
+    cover_v_path: str = "",
+    cover_h_path: str = "",
+    cover_169_path: str = "",
+    summary: str = "",
+    payload: dict[str, Any] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """统一验收与入库入口：将 Agent 产出的标题/封面/文案/复现文档写入 publish_episodes、publish.json 与 文案.txt。"""
+    k = _validate_pack_kind(kind)
+    meta = PACK_KIND_META[k]
+    cfg = cfg or config.load_config()
+    ep = get_episode(conn, episode_id)
+    if not ep:
+        raise ValueError("找不到该发布期次")
+
+    ep_dir, upload_dir = _resolve_pack_ep_dir(conn, ep, cfg)
+    scanned = find_agent_pack_outputs(ep_dir, kind=k, dispatched_at=0.0, allow_fresh=True)
+
+    # 合并显式 result_path / payload
+    extra_data: dict[str, Any] = {}
+    if result_path:
+        rp = Path(result_path).expanduser()
+        if rp.is_file():
+            extra_data = _read_json_if_valid(rp)
+    if isinstance(payload, dict) and payload:
+        extra_data = {**extra_data, **payload}
+
+    pj = dict(ep.get("publishJson") or {})
+    pj["folder"] = str(ep_dir)
+    ingested_parts: list[str] = []
+
+    # 1) 标题入库
+    if k in ("titles", "all"):
+        src_t = extra_data if isinstance(extra_data.get("candidates"), list) else (scanned.get("titlesData") or {})
+        raw_cands = src_t.get("candidates") if isinstance(src_t, dict) else None
+        if isinstance(raw_cands, list) and raw_cands:
+            clean_cands: list[dict[str, str]] = []
+            for idx, item in enumerate(raw_cands[:8]):
+                if not isinstance(item, dict):
+                    continue
+                t = str(item.get("title") or "").strip()
+                if not t:
+                    continue
+                clean_cands.append({
+                    "motive": str(item.get("motive") or TITLE_MOTIVES[idx % len(TITLE_MOTIVES)]).strip(),
+                    "title": t,
+                    "reason": str(item.get("reason") or "").strip(),
+                    "cover_text": str(item.get("cover_text") or t[:14]).strip(),
+                })
+            if clean_cands:
+                pj["title_candidates"] = clean_cands
+                desc = str(src_t.get("description") or "").strip()
+                if desc and (not pj.get("description") or pj.get("description") == ep["title"]):
+                    pj["description"] = desc
+                raw_tags = src_t.get("tags") or []
+                if isinstance(raw_tags, list) and raw_tags and not pj.get("tags"):
+                    pj["tags"] = [str(x).lstrip("#").strip() for x in raw_tags if str(x).strip()][:8]
+                if not pj.get("cover_headline") and clean_cands[0].get("cover_text"):
+                    pj["cover_headline"] = clean_cands[0]["cover_text"]
+                ingested_parts.append(f"{len(clean_cands)} 个标题")
+
+    # 2) 封面入库
+    new_cv = str(ep.get("coverVPath") or "")
+    new_ch = str(ep.get("coverHPath") or "")
+    if k in ("covers", "all"):
+        cov_map = dict(scanned.get("covers") or {})
+        extra_covs = extra_data.get("covers") if isinstance(extra_data.get("covers"), dict) else extra_data
+        for slot, explicit_val, fallback_keys in (
+            ("cover_v", cover_v_path, ("cover_v_path", "cover_v")),
+            ("cover_h", cover_h_path, ("cover_h_path", "cover_h")),
+            ("cover_169", cover_169_path, ("cover_169_path", "cover_169")),
+            ("en_card", "", ("en_card_path", "en_card")),
+        ):
+            cand_val = (explicit_val or "").strip()
+            if not cand_val and isinstance(extra_covs, dict):
+                for fk in fallback_keys:
+                    if extra_covs.get(fk):
+                        cand_val = str(extra_covs[fk]).strip()
+                        break
+            if cand_val:
+                cp = Path(cand_val).expanduser()
+                if cp.is_file() and cp.stat().st_size > 100:
+                    cov_map[slot] = str(cp)
+
+        final_covs: dict[str, str] = {}
+        for slot, cname in (
+            ("cover_v", COVER_V_NAME),
+            ("cover_h", COVER_H_NAME),
+            ("cover_169", COVER_169_NAME),
+            ("en_card", EN_CARD_NAME),
+        ):
+            raw_p = str(cov_map.get(slot) or "").strip()
+            if raw_p:
+                src_p = Path(raw_p).expanduser()
+                if src_p.is_file() and src_p.stat().st_size > 100:
+                    final_covs[slot] = _copy_cover_to_upload(src_p, upload_dir, cname)
+
+        # 若有 4:3 横封面但缺 16:9，尽力用 ffmpeg 自动垫出 16:9
+        if final_covs.get("cover_h") and not final_covs.get("cover_169"):
+            try:
+                from . import covers as _covers_mod
+
+                out_169 = upload_dir / COVER_169_NAME
+                _covers_mod.widen_to_16x9(Path(final_covs["cover_h"]), out_169)
+                if out_169.is_file() and out_169.stat().st_size > 100:
+                    final_covs["cover_169"] = str(out_169.resolve())
+            except Exception:
+                pass
+
+        if final_covs:
+            if final_covs.get("cover_v"):
+                new_cv = final_covs["cover_v"]
+                pj["cover_v_path"] = final_covs["cover_v"]
+            if final_covs.get("cover_h"):
+                new_ch = final_covs["cover_h"]
+                pj["cover_h_path"] = final_covs["cover_h"]
+            if final_covs.get("cover_169"):
+                pj["cover_169_path"] = final_covs["cover_169"]
+                if not new_ch:
+                    new_ch = final_covs["cover_169"]
+            if final_covs.get("en_card"):
+                pj["en_card_path"] = final_covs["en_card"]
+            ingested_parts.append(f"{len(final_covs)} 张封面")
+
+    # 3) 分平台文案入库
+    if k in ("copy", "all"):
+        plats_in = _extract_copy_platforms(extra_data)
+        if not plats_in:
+            plats_in = _extract_copy_platforms(scanned.get("copyData") or {})
+        if plats_in:
+            plat_map = dict(pj.get("platforms") or {})
+            merged_cnt = 0
+            for pid, item in plats_in.items():
+                strat = platform_strategy_for(pid, cfg)
+                t = str(item.get("title") or "").strip()
+                d = str(item.get("description") or item.get("text") or "").strip()
+                raw_tags = item.get("tags") or []
+                if isinstance(raw_tags, str):
+                    raw_tags = [x.strip() for x in re.split(r"[\s,，]+", raw_tags) if x.strip()]
+                tags = [str(x).lstrip("#").strip() for x in raw_tags if str(x).strip()][:12]
+                if not (t or d or tags):
+                    continue
+                updated_item: dict[str, Any] = {
+                    **(plat_map.get(pid) or {}),
+                    "lang": str(item.get("lang") or strat["lang"]).lower(),
+                    "format": str(item.get("format") or strat["format"]).lower(),
+                    "title": t or (plat_map.get(pid) or {}).get("title") or ep["title"],
+                    "description": d or (plat_map.get(pid) or {}).get("description") or t,
+                    "tags": tags,
+                }
+                if item.get("card_headline"):
+                    updated_item["card_headline"] = str(item["card_headline"]).strip()
+                if isinstance(item.get("card_bullets"), list) and item["card_bullets"]:
+                    updated_item["card_bullets"] = [str(x).strip() for x in item["card_bullets"] if str(x).strip()][:4]
+                plat_map[pid] = updated_item
+                merged_cnt += 1
+            if merged_cnt:
+                pj["platforms"] = plat_map
+                ingested_parts.append(f"{merged_cnt} 个平台文案")
+
+    if not ingested_parts:
+        expected_hint = str(upload_dir) if k == "covers" else str(ep_dir / "analysis" / meta["result_name"])
+        raise ValueError(f"尚未检测到「{meta['label']}」的有效产出（预期路径：{expected_hint}）")
+
+    # 4) 读取复现文档
+    raw_doc = (
+        doc_path
+        or str(extra_data.get("doc_path") or "")
+        or str((scanned.get("rawResult") or {}).get("doc_path") or "")
+        or scanned.get("docPath")
+        or ""
+    ).strip()
+    final_doc_path = ""
+    doc_content = ""
+    if raw_doc:
+        dp = Path(raw_doc).expanduser()
+        if dp.is_file():
+            final_doc_path = str(dp.resolve())
+            try:
+                doc_content = dp.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                doc_content = ""
+
+    clean_summary = (
+        summary
+        or str(extra_data.get("summary") or "")
+        or str((scanned.get("rawResult") or {}).get("summary") or "")
+        or f"Agent {meta['label']}完成：{' · '.join(ingested_parts)}"
+    ).strip()
+
+    ap = dict(pj.get("agent_pack") or {}) if isinstance(pj.get("agent_pack"), dict) else {}
+    prev_state = dict(ap.get(k) or {}) if isinstance(ap.get(k), dict) else {}
+    prev_state.update({
+        "kind": k,
+        "epDir": str(ep_dir),
+        "status": "done",
+        "docPath": final_doc_path,
+        "docContent": doc_content[:24000],
+        "summary": clean_summary[:600],
+        "completedAt": db.now_iso(),
+    })
+    ap[k] = prev_state
+    pj["agent_pack"] = ap
+
+    packed = pack_episode(
+        conn,
+        episode_id,
+        cover_v_path=new_cv,
+        cover_h_path=new_ch,
+        publish_json=pj,
+    )
+    if upload_dir.is_dir():
+        try:
+            (upload_dir / "publish.json").write_text(json.dumps(pj, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    db.log_event(conn, f"EP{ep['episode']}", f"Agent {meta['label']}", "验收并入库发布包", " · ".join(ingested_parts))
+    events.BUS.publish("agent_publish_done", {
+        "episodeId": episode_id,
+        "kind": k,
+        "docPath": final_doc_path,
+        "toast": f"Agent 已完成 EP{ep['episode']}「{meta['label']}」并自动入库！",
+    })
+    return {
+        "ok": True,
+        "episodeId": episode_id,
+        "kind": k,
+        "ingested": ingested_parts,
+        "docPath": final_doc_path,
+        "docContent": doc_content,
+        "summary": clean_summary,
+        "copyTxtPath": packed.get("copyTxtPath", ""),
+        "episode": packed["episode"],
+    }

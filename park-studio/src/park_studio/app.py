@@ -83,6 +83,37 @@ class CutAgentCompleteReq(BaseModel):
     cover_frame_timestamps: list[float] | None = None
 
 
+class PublishAgentPrepareReq(BaseModel):
+    kind: str = "titles"      # titles | covers | copy | all
+    prompt_text: str = ""
+    include_coupling_footer: bool = True
+    headline: str = ""
+    subtitle: str = ""
+
+
+class PublishAgentDispatchReq(BaseModel):
+    kind: str = "titles"      # titles | covers | copy | all
+    prompt_text: str = ""
+    include_coupling_footer: bool = True
+    headline: str = ""
+    subtitle: str = ""
+    dispatch_mode: str = ""   # orca | cli（留空读 config / 跟随剪辑 Agent）
+    orca_agent: str = ""      # antigravity | codex | dsh（留空读 config / 跟随剪辑 Agent）
+    focus_orca: bool = True
+    revision_note: str = ""   # 非空时向同一会话追发返工修改指令
+
+
+class PublishAgentCompleteReq(BaseModel):
+    kind: str = "titles"      # titles | covers | copy | all
+    result_path: str = ""
+    doc_path: str = ""
+    cover_v_path: str = ""
+    cover_h_path: str = ""
+    cover_169_path: str = ""
+    summary: str = ""
+    payload: dict[str, Any] | None = None
+
+
 class CutImportMediaReq(BaseModel):
     video_path: str = ""
     srt_path: str = ""
@@ -1422,13 +1453,22 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
                 allowed_exact.add(Path(r["source_file"]).expanduser().resolve())
             except Exception:
                 pass
-        for r in conn.execute("SELECT video_path, cover_v_path, cover_h_path FROM publish_episodes").fetchall():
+        for r in conn.execute("SELECT video_path, cover_v_path, cover_h_path, publish_json FROM publish_episodes").fetchall():
             for col in ("video_path", "cover_v_path", "cover_h_path"):
                 if r[col]:
                     try:
                         allowed_exact.add(Path(r[col]).expanduser().resolve())
                     except Exception:
                         pass
+            if r["publish_json"]:
+                try:
+                    pj_s = json.loads(r["publish_json"])
+                    for jk in ("cover_169_path", "en_card_path", "cover_v_path", "cover_h_path"):
+                        val = str(pj_s.get(jk) or "").strip()
+                        if val:
+                            allowed_exact.add(Path(val).expanduser().resolve())
+                except Exception:
+                    pass
         ok_root = any(root in target.parents or target == root for root in allowed_roots)
         if not ok_root and target not in allowed_exact:
             raise HTTPException(403, "只允许预览当前工程目录或已绑定的视频与封面文件")
@@ -3540,6 +3580,365 @@ def create_app(db_file: Path | None = None, *, start_proactive: bool | None = No
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {**res, "episodes": publisher.list_episodes(conn), "daemonLogs": _recent_logs()}
+
+    # ---------- Agent 优先的发布包装工作流（选标题 / 封面工坊 / 分平台文案 / 三合一） ----------
+    @app.get("/api/publish/{episode_id}/agent-brief")
+    def api_publish_agent_brief(episode_id: int, kind: str = "titles") -> dict[str, Any]:
+        try:
+            k = publisher._validate_pack_kind(kind)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ep = publisher.get_episode(conn, episode_id)
+        if not ep:
+            raise HTTPException(404, "找不到该发布期次")
+        meta_k = publisher.PACK_KIND_META[k]
+        ap = ((ep.get("publishJson") or {}).get("agent_pack") or {}).get(k) or {}
+        folder = str(ap.get("epDir") or (ep.get("publishJson") or {}).get("folder") or "").strip()
+        if folder:
+            bf = Path(folder).expanduser() / "analysis" / meta_k["brief_name"]
+            if bf.is_file():
+                try:
+                    return {
+                        "ok": True,
+                        "kind": k,
+                        "briefPath": str(bf),
+                        "brief": json.loads(bf.read_text(encoding="utf-8")),
+                        "episode": ep,
+                    }
+                except Exception:
+                    pass
+        return {"ok": True, "kind": k, "briefPath": "", "brief": None, "episode": ep}
+
+    @app.post("/api/publish/{episode_id}/agent-prepare")
+    def api_publish_agent_prepare(episode_id: int, req: PublishAgentPrepareReq | None = None) -> dict[str, Any]:
+        r = req or PublishAgentPrepareReq()
+        cfg = config.load_config()
+        try:
+            ws = publisher.prepare_agent_pack_workspace(
+                conn,
+                episode_id=episode_id,
+                kind=r.kind,
+                prompt_text=r.prompt_text,
+                include_coupling_footer=r.include_coupling_footer,
+                headline=r.headline,
+                subtitle=r.subtitle,
+                cfg=cfg,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ep = publisher.get_episode(conn, episode_id)
+        return {"ok": True, "workspace": ws, "episode": ep, "episodes": publisher.list_episodes(conn)}
+
+    @app.post("/api/publish/{episode_id}/agent-dispatch")
+    def api_publish_agent_dispatch(episode_id: int, req: PublishAgentDispatchReq) -> dict[str, Any]:
+        import time as _time
+
+        cfg = config.load_config()
+        try:
+            k = publisher._validate_pack_kind(req.kind)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ep = publisher.get_episode(conn, episode_id)
+        if not ep:
+            raise HTTPException(404, "找不到该发布期次")
+
+        meta_k = publisher.PACK_KIND_META[k]
+        pack_cfg = ai.resolve_pack_agent_config(cfg)
+        state = ((ep.get("publishJson") or {}).get("agent_pack") or {}).get(k) or {}
+        rev_note = (req.revision_note or "").strip()
+
+        # 追发修改意见到已有持久化会话（Orca 或 CLI）
+        if rev_note:
+            prev_sid = str(state.get("sessionId") or "").strip()
+            prev_transport = str(state.get("transport") or "").strip()
+            ep_dir_s = str(state.get("epDir") or (ep.get("publishJson") or {}).get("folder") or "").strip()
+            if not prev_sid or not ep_dir_s:
+                raise HTTPException(400, f"当前「{meta_k['label']}」没有可复用的 Agent 会话，请先发起新的 Agent 任务")
+            ep_dir = Path(ep_dir_s).expanduser().resolve()
+            upload_dir = ep_dir / "final" / "上传"
+            res_target = ep_dir / "analysis" / meta_k["result_name"]
+            doc_target = ep_dir / "analysis" / meta_k["doc_name"]
+            rev_file = ep_dir / "analysis" / meta_k["rev_name"]
+            target_hint = str(upload_dir) if k == "covers" else str(res_target)
+            rev_prompt = (
+                f"请基于上一次「{meta_k['label']}」结果继续修改：\n{rev_note}\n\n"
+                f"修改完成后仍将结果落盘到 {target_hint}，并同步更新详细复现文档 {doc_target}，"
+                f"最后回调 POST http://127.0.0.1:8792/api/publish/{episode_id}/agent-complete（JSON 体含 {{\"kind\":\"{k}\"}}）。"
+            )
+            now_ts = _time.time()
+
+            if prev_transport == "orca":
+                try:
+                    sent = ai.send_orca_agent_message(
+                        prev_sid,
+                        rev_prompt,
+                        prompt_file=rev_file,
+                        task_hint=meta_k["task_hint"],
+                    )
+                except ai.AIError as exc:
+                    raise HTTPException(502, str(exc)) from exc
+                ep_new = publisher.update_agent_pack_state(conn, episode_id, k, {
+                    "status": "running",
+                    "dispatchedAt": now_ts,
+                    "lastRevision": rev_note,
+                })
+                db.log_event(conn, f"EP{ep['episode']}", "Orca Agent", f"追发{meta_k['label']}修改意见", rev_note[:44])
+                return {
+                    "ok": True,
+                    "transport": "orca",
+                    "kind": k,
+                    "sessionId": prev_sid,
+                    "sent": sent,
+                    "episode": ep_new,
+                    "episodes": publisher.list_episodes(conn),
+                }
+
+            vp_parent = Path(str(ep.get("videoPath") or "")).expanduser().parent if ep.get("videoPath") else ep_dir
+            ep_new = publisher.update_agent_pack_state(conn, episode_id, k, {
+                "status": "running",
+                "dispatchedAt": now_ts,
+                "lastRevision": rev_note,
+            })
+
+            def run_cli_pack_rev(log_fn) -> dict[str, Any]:
+                log_fn(f"正在向原「{meta_k['label']}」会话（{prev_sid}）追发修改意见…")
+                res = ai.run_agent_cut_persistent(
+                    rev_prompt,
+                    cwd=ep_dir,
+                    extra_dirs=[vp_parent] if vp_parent.is_dir() else [],
+                    resume_id=prev_sid,
+                    prompt_file=rev_file,
+                    task_hint=meta_k["task_hint"],
+                    cfg=pack_cfg["effectiveCfg"],
+                    timeout=900,
+                )
+                log_fn(f"Agent 修改完成（{res['backend']}/{res['model']}），正在验收并入库…")
+                c2 = db.connect(db_file)
+                try:
+                    publisher.update_agent_pack_state(c2, episode_id, k, {
+                        "sessionId": res.get("sessionId") or prev_sid,
+                        "resumeCmd": res.get("resumeCmd") or state.get("resumeCmd") or "",
+                        "reply": (res.get("text") or "")[:12000],
+                    })
+                    found = publisher.find_agent_pack_outputs(ep_dir, kind=k, dispatched_at=now_ts, allow_fresh=True)
+                    if found.get("ready"):
+                        comp = publisher.complete_agent_pack(c2, episode_id=episode_id, kind=k, cfg=cfg)
+                        log_fn(f"✓ 「{meta_k['label']}」已自动验收并入库：{' · '.join(comp.get('ingested') or [])}")
+                        return {**res, **comp}
+                    publisher.update_agent_pack_state(c2, episode_id, k, {"status": "waiting_output"})
+                    log_fn("Agent 已回复，暂未检测到新产出文件（可点「立即检测结果并入库」）。")
+                    return res
+                finally:
+                    c2.close()
+
+            job = cutter.JOBS.start(f"agent_pack_{k}_rev", f"Agent {meta_k['label']}返工 · {rev_note[:16]}", run_cli_pack_rev)
+            return {
+                "ok": True,
+                "transport": "cli",
+                "kind": k,
+                "job": job,
+                "episode": ep_new,
+                "episodes": publisher.list_episodes(conn),
+            }
+
+        # 全新派发
+        try:
+            ws = publisher.prepare_agent_pack_workspace(
+                conn,
+                episode_id=episode_id,
+                kind=k,
+                prompt_text=req.prompt_text,
+                include_coupling_footer=req.include_coupling_footer,
+                headline=req.headline,
+                subtitle=req.subtitle,
+                cfg=cfg,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        dispatch_mode = (req.dispatch_mode or pack_cfg["dispatchMode"]).strip().lower()
+        if dispatch_mode not in ("orca", "cli"):
+            dispatch_mode = "orca"
+        if dispatch_mode == "orca" and not ai.find_orca_cli():
+            dispatch_mode = "cli"
+
+        now_ts = _time.time()
+        ep_dir = Path(ws["epDir"])
+        prompt_file = Path(ws["promptPath"])
+        vp_raw = str(ws.get("videoPath") or "").strip()
+        extra_dirs = [Path(vp_raw).expanduser().parent] if (vp_raw and Path(vp_raw).expanduser().is_file()) else []
+
+        if dispatch_mode == "orca":
+            orca_agent = (req.orca_agent or pack_cfg["orcaAgent"]).strip() or "antigravity"
+            try:
+                launched = ai.launch_orca_agent_session(
+                    ws["fullPrompt"],
+                    cwd=ep_dir,
+                    agent=orca_agent,
+                    model=pack_cfg["model"],
+                    worktree=pack_cfg["orcaWorktree"],
+                    focus=bool(req.focus_orca),
+                    prompt_file=prompt_file,
+                    task_hint=meta_k["task_hint"],
+                )
+            except ai.AIError as exc:
+                raise HTTPException(502, str(exc)) from exc
+            ep_new = publisher.update_agent_pack_state(conn, episode_id, k, {
+                "kind": k,
+                "epDir": ws["epDir"],
+                "promptDraft": ws["userPrompt"],
+                "couplingFooter": ws["couplingFooter"],
+                "transport": "orca",
+                "backend": launched["backend"],
+                "sessionId": launched.get("sessionId") or "",
+                "resumeCmd": launched.get("resumeCmd") or "",
+                "worktree": launched.get("worktree") or "",
+                "status": "running",
+                "dispatchedAt": now_ts,
+                "docPath": "",
+                "docContent": "",
+                "summary": "",
+            })
+            db.log_event(conn, f"EP{ws['episode']}", launched["backend"], f"在 Orca 拉起{meta_k['label']}会话", f"{ws['title'][:24]} · {launched.get('sessionId', '')[:20]}")
+            return {
+                "ok": True,
+                "transport": "orca",
+                "kind": k,
+                "launched": launched,
+                "workspace": ws,
+                "episode": ep_new,
+                "episodes": publisher.list_episodes(conn),
+            }
+
+        # 通道 B：后台持久化 Agent CLI
+        ep_new = publisher.update_agent_pack_state(conn, episode_id, k, {
+            "kind": k,
+            "epDir": ws["epDir"],
+            "promptDraft": ws["userPrompt"],
+            "couplingFooter": ws["couplingFooter"],
+            "transport": "cli",
+            "status": "running",
+            "dispatchedAt": now_ts,
+            "docPath": "",
+            "docContent": "",
+            "summary": "",
+        })
+
+        def run_cli_pack(log_fn) -> dict[str, Any]:
+            log_fn(f"已准备工程目录：{ep_dir}")
+            log_fn(f"正在拉起持久化 Agent CLI（{pack_cfg['backend']}）执行「{meta_k['label']}」…")
+            res = ai.run_agent_cut_persistent(
+                ws["fullPrompt"],
+                cwd=ep_dir,
+                extra_dirs=extra_dirs,
+                prompt_file=prompt_file,
+                task_hint=meta_k["task_hint"],
+                cfg=pack_cfg["effectiveCfg"],
+                timeout=900,
+            )
+            sid = res.get("sessionId") or ""
+            rcmd = res.get("resumeCmd") or ""
+            log_fn(f"Agent 执行完成（{res['backend']}/{res['model']}）" + (f" · 会话 ID: {sid}" if sid else ""))
+            c2 = db.connect(db_file)
+            try:
+                publisher.update_agent_pack_state(c2, episode_id, k, {
+                    "transport": "cli",
+                    "backend": f"{res['backend']}/{res['model']}",
+                    "sessionId": sid,
+                    "resumeCmd": rcmd,
+                    "reply": (res.get("text") or "")[:12000],
+                })
+                found = publisher.find_agent_pack_outputs(ep_dir, kind=k, dispatched_at=now_ts, allow_fresh=True)
+                if found.get("ready"):
+                    comp = publisher.complete_agent_pack(c2, episode_id=episode_id, kind=k, cfg=cfg)
+                    log_fn(f"✓ 已自动验收并入库：{' · '.join(comp.get('ingested') or [])}")
+                    return {**res, **comp}
+                publisher.update_agent_pack_state(c2, episode_id, k, {"status": "waiting_output"})
+                log_fn(f"提示：Agent 已回复，暂未检测到新产出文件（可查看回执或在 Agent 会话中继续，落盘后自动入库）。")
+                return {**res, "folder": str(ep_dir)}
+            finally:
+                c2.close()
+
+        job = cutter.JOBS.start(f"agent_pack_{k}_cli", f"Agent {meta_k['label']} · {ws['title'][:18]}", run_cli_pack)
+        db.log_event(conn, f"EP{ws['episode']}", "Agent CLI", f"派发{meta_k['label']}任务", ws["title"][:36])
+        return {
+            "ok": True,
+            "transport": "cli",
+            "kind": k,
+            "job": job,
+            "workspace": ws,
+            "episode": ep_new,
+            "episodes": publisher.list_episodes(conn),
+        }
+
+    @app.get("/api/publish/{episode_id}/agent-poll")
+    def api_publish_agent_poll(episode_id: int, kind: str = "titles", force: bool = False) -> dict[str, Any]:
+        try:
+            k = publisher._validate_pack_kind(kind)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ep = publisher.get_episode(conn, episode_id)
+        if not ep:
+            raise HTTPException(404, "找不到该发布期次")
+        state = ((ep.get("publishJson") or {}).get("agent_pack") or {}).get(k) or {}
+        status = str(state.get("status") or "idle")
+        folder = str(state.get("epDir") or (ep.get("publishJson") or {}).get("folder") or "").strip()
+        if not folder:
+            return {"ok": True, "kind": k, "status": status, "ready": False, "writing": False, "episode": ep}
+        ep_dir = Path(folder).expanduser()
+        dispatched_at = 0.0 if force else float(state.get("dispatchedAt") or 0.0)
+        found = publisher.find_agent_pack_outputs(ep_dir, kind=k, dispatched_at=dispatched_at, allow_fresh=force)
+        if found["ready"] and (status != "done" or force):
+            try:
+                comp = publisher.complete_agent_pack(conn, episode_id=episode_id, kind=k, cfg=config.load_config())
+                return {
+                    "ok": True,
+                    "kind": k,
+                    "status": "done",
+                    "ready": True,
+                    "writing": False,
+                    "completed": True,
+                    **comp,
+                    "episodes": publisher.list_episodes(conn),
+                }
+            except ValueError as exc:
+                return {"ok": False, "kind": k, "status": status, "ready": False, "error": str(exc), "episode": ep}
+        return {
+            "ok": True,
+            "kind": k,
+            "status": status,
+            "ready": bool(found["ready"]),
+            "writing": bool(found["writing"]),
+            "resultPath": found.get("resultPath") or "",
+            "docPath": found.get("docPath") or "",
+            "episode": ep,
+        }
+
+    @app.post("/api/publish/{episode_id}/agent-complete")
+    def api_publish_agent_complete(episode_id: int, req: PublishAgentCompleteReq | None = None) -> dict[str, Any]:
+        r = req or PublishAgentCompleteReq()
+        cfg = config.load_config()
+        try:
+            comp = publisher.complete_agent_pack(
+                conn,
+                episode_id=episode_id,
+                kind=r.kind,
+                result_path=r.result_path,
+                doc_path=r.doc_path,
+                cover_v_path=r.cover_v_path,
+                cover_h_path=r.cover_h_path,
+                cover_169_path=r.cover_169_path,
+                summary=r.summary,
+                payload=r.payload,
+                cfg=cfg,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            **comp,
+            "episodes": publisher.list_episodes(conn),
+            "lifecycle": _build_lifecycle(cfg),
+        }
 
     @app.post("/api/system/open-folder")
     def api_system_open_folder(req: OpenFolderReq) -> dict[str, Any]:

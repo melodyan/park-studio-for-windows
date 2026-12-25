@@ -15,6 +15,344 @@
   let curPubEpId = null;
   let showArchivedPub = false;
 
+  // ==================== 发布包装 Agent 状态与模板（标题 / 封面 / 分平台文案 / 三合一） ====================
+  const PACK_DEFAULT_TPLS = {
+    titles: '{{video_path}}    这是我的成片视频地址\n当前暂定主题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n\n我想让你帮我为这条视频起 6 个高点击率、彼此角度完全不同的备选标题（每条附带点击动机、观众为什么会点、以及配套的封面大字），不要调用任何skill   完全用你自己的判断、你的审美、你对人性和短视频点击心理的理解来做   做完后，请你出一份详细的标题策略与复现文档，把你这次的切入角度、标题句式、用词习惯、反差/钩子是怎么设计的、封面大字是怎么和标题搭配的，尽量写得详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个标题水准',
+    covers: '{{video_path}}    这是我的成片视频地址\n当前主标题 / 封面大字：{{cover_headline}}\n可选副标题 / 卖点标签：{{cover_subtitle}}\n封面输出目录：{{upload_dir}}\n\n我想让你帮我为这条视频设计并生成 3 个比例的高点击率封面（竖版 3:4/9:16、横版 4:3、16:9 横版），体现出你的审美   不要调用任何skill   完全用你自己的能力   你的审美  你的构图与配色想法来做   做好之后，请你出一份详细的封面设计文档，把你这次的选帧/人物处理逻辑、整体风格与配色、字体与排版比例、花字/装饰元素位置、光影与细节处理，帮我整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套封面风格出来',
+    copy: '{{video_path}}    这是我的成片视频地址\n当前主标题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n我想让你帮我为上面每个平台写出真正原生的标题、正文/简介和话题标签（英文平台写成地道英文独立内容，绝不生硬机翻或让英文纯文字/图文帖去提看中文视频），不要调用任何skill   完全用你自己的能力   你的语感和表达审美来做   写完之后，请你出一份详细的分平台文案策略与复现文档，把你对每个平台的语气定位、开头钩子、段落结构、互动/引导话术、话题标签选择规则整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套文案水准',
+    all: '{{video_path}}    这是我的成片视频地址\n当前暂定主题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n封面大字参考：{{cover_headline}}  副标题参考：{{cover_subtitle}}\n封面输出目录：{{upload_dir}}\n当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n我想让你把这条视频的发布包装三件事（① 6 个不同动机的备选标题 + ② 3 比例封面：3:4/9:16 竖、4:3 横、16:9 横 + ③ 上述各平台专属文案与标签）整体统筹起来一次性做完，保持视觉与文案风格高度统一，体现出你的审美   不要调用任何skill   完全用你自己的能力   你的审美  你的想法来做   全部完成后，请你出一份详细的发布包装复现文档，把你的整体创意主线、标题方法、封面设计参数（配色/字体/排版/选帧）、以及各平台文案规则整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出整套包装风格',
+  };
+  const PACK_KIND_UI = {
+    titles: { label: '选标题', cfgKey: 'packTitlesPromptTemplate', docLabel: '标题策略与复现文档' },
+    covers: { label: '封面工坊', cfgKey: 'packCoversPromptTemplate', docLabel: '封面设计与复现文档' },
+    copy:   { label: '分平台文案', cfgKey: 'packCopyPromptTemplate', docLabel: '分平台文案与复现文档' },
+    all:    { label: '三合一全套包装', cfgKey: 'packAllPromptTemplate', docLabel: '发布包装完整复现文档' },
+  };
+  const PACK_KINDS = ['titles', 'covers', 'copy', 'all'];
+  const packOpenPanels = {};    // { `${epId}:${kind}`: true/false }
+  const packPromptVisible = {}; // { `${epId}:${kind}`: true/false }（默认隐藏大段提示词）
+  const packDraftOverrides = {}; // { `${epId}:${kind}`: string }
+  const packEditingPlats = {};  // { `${epId}:${pid}`: true/false }（分平台文案卡片内联编辑态）
+  const packActiveJobs = {};     // { `${epId}:${kind}`: jobObj }
+  const packJobTimers = {};      // { `${epId}:${kind}`: timerId }
+  let packWatchTimer = null;
+
+  function openCoverLightbox(items, startIdx = 0) {
+    if (!Array.isArray(items) || !items.length) return;
+    let idx = Math.max(0, Math.min(startIdx, items.length - 1));
+    let zoom = 0; // 0 = fit-to-window; >0 = multiplier of naturalWidth (0.5 .. 3.0)
+
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:120;background:rgba(10,11,14,.92);backdrop-filter:blur(8px);display:flex;flex-direction:column;color:#f3f4f6';
+    overlay.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;padding:12px 18px;border-bottom:1px solid rgba(255,255,255,.1);flex-wrap:wrap">
+        <div class="min0" style="display:flex;flex-direction:column;gap:2px;margin-right:auto">
+          <b id="lbTitle" style="font-size:14px"></b>
+          <span id="lbPath" class="mono clip1" style="font-size:11px;color:rgba(255,255,255,.6);max-width:46vw"></span>
+        </div>
+        <button type="button" class="btn s" id="lbZoomOut" title="缩小 (-)">－</button>
+        <button type="button" class="btn s" id="lbZoomLbl" title="点击切换适应窗口 / 100% / 150% / 200%" style="min-width:86px">适应窗口</button>
+        <button type="button" class="btn s" id="lbZoomIn" title="放大 (+)">＋</button>
+        <button type="button" class="btn ghost s" id="lbReset" style="color:#d1d5db">重置</button>
+        <button type="button" class="btn ghost s" id="lbOpenTab" style="color:#d1d5db">新标签打开</button>
+        <button type="button" class="btn ghost s" id="lbOpenDir" style="color:#d1d5db">📂 打开目录</button>
+        <button type="button" class="btn s" id="lbClose">关闭 (Esc)</button>
+      </div>
+      <div id="lbStage" style="position:relative;flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:24px">
+        <img id="lbImg" alt="" style="border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.6);background:#111;user-select:none">
+      </div>
+      ${items.length > 1 ? `
+        <div style="display:flex;align-items:center;justify-content:center;gap:14px;padding:10px 18px;border-top:1px solid rgba(255,255,255,.1)">
+          <button type="button" class="btn s" id="lbPrev">‹ 上一张</button>
+          <span id="lbPager" class="mono" style="font-size:12px;color:rgba(255,255,255,.72)"></span>
+          <button type="button" class="btn s" id="lbNext">下一张 ›</button>
+        </div>
+      ` : ''}
+    `;
+
+    const imgEl = overlay.querySelector('#lbImg');
+    const titleEl = overlay.querySelector('#lbTitle');
+    const pathEl = overlay.querySelector('#lbPath');
+    const zoomBtn = overlay.querySelector('#lbZoomLbl');
+    const pagerEl = overlay.querySelector('#lbPager');
+    const stageEl = overlay.querySelector('#lbStage');
+
+    const applyZoom = () => {
+      if (zoom <= 0) {
+        imgEl.style.width = '';
+        imgEl.style.maxWidth = '92vw';
+        imgEl.style.maxHeight = '78vh';
+        imgEl.style.objectFit = 'contain';
+        imgEl.style.cursor = 'zoom-in';
+        zoomBtn.textContent = '适应窗口';
+      } else {
+        const natW = imgEl.naturalWidth || 960;
+        imgEl.style.maxWidth = 'none';
+        imgEl.style.maxHeight = 'none';
+        imgEl.style.width = `${Math.round(natW * zoom)}px`;
+        imgEl.style.objectFit = '';
+        imgEl.style.cursor = 'zoom-out';
+        zoomBtn.textContent = `${Math.round(zoom * 100)}%`;
+      }
+    };
+
+    const renderItem = () => {
+      const it = items[idx];
+      zoom = 0;
+      titleEl.textContent = `${it.label} · ${idx + 1} / ${items.length}`;
+      pathEl.textContent = it.path || '';
+      imgEl.alt = it.label || '';
+      imgEl.src = it.url;
+      if (pagerEl) pagerEl.textContent = `${idx + 1} / ${items.length}`;
+      applyZoom();
+    };
+
+    const stepZoom = delta => {
+      if (zoom <= 0) zoom = delta > 0 ? 1.0 : 0.75;
+      else zoom = Math.max(0.5, Math.min(3.0, Math.round((zoom + delta) * 100) / 100));
+      applyZoom();
+    };
+
+    const cycleZoom = () => {
+      const stops = [0, 1.0, 1.5, 2.0];
+      const curIdx = stops.findIndex(v => Math.abs(v - zoom) < 0.05);
+      zoom = stops[(curIdx + 1) % stops.length];
+      applyZoom();
+    };
+
+    const close = () => {
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+    };
+
+    const onKey = e => {
+      if (e.key === 'Escape') close();
+      else if (e.key === 'ArrowLeft' && items.length > 1) { idx = (idx - 1 + items.length) % items.length; renderItem(); }
+      else if (e.key === 'ArrowRight' && items.length > 1) { idx = (idx + 1) % items.length; renderItem(); }
+      else if (e.key === '+' || e.key === '=') stepZoom(0.25);
+      else if (e.key === '-' || e.key === '_') stepZoom(-0.25);
+      else if (e.key === '0') { zoom = 0; applyZoom(); }
+    };
+
+    imgEl.onclick = e => { e.stopPropagation(); zoom = zoom <= 0 ? 1.0 : 0; applyZoom(); };
+    stageEl.onclick = e => { if (e.target === stageEl) close(); };
+    stageEl.addEventListener('wheel', e => {
+      e.preventDefault();
+      stepZoom(e.deltaY < 0 ? 0.2 : -0.2);
+    }, { passive: false });
+    overlay.querySelector('#lbZoomIn').onclick = () => stepZoom(0.25);
+    overlay.querySelector('#lbZoomOut').onclick = () => stepZoom(-0.25);
+    overlay.querySelector('#lbZoomLbl').onclick = cycleZoom;
+    overlay.querySelector('#lbReset').onclick = () => { zoom = 0; applyZoom(); };
+    overlay.querySelector('#lbOpenTab').onclick = () => window.open(items[idx].url, '_blank', 'noopener');
+    overlay.querySelector('#lbOpenDir').onclick = () => {
+      const p = items[idx].path;
+      if (p) PS.api('POST', '/api/system/open-folder', { path: p }).catch(() => {});
+    };
+    overlay.querySelector('#lbClose').onclick = close;
+    overlay.querySelector('#lbPrev')?.addEventListener('click', () => { idx = (idx - 1 + items.length) % items.length; renderItem(); });
+    overlay.querySelector('#lbNext')?.addEventListener('click', () => { idx = (idx + 1) % items.length; renderItem(); });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(overlay);
+    renderItem();
+  }
+
+  function pKey(epId, kind) { return `${epId}:${kind}`; }
+
+  function stopPackWatch() {
+    if (packWatchTimer) { clearInterval(packWatchTimer); packWatchTimer = null; }
+  }
+  function stopPackJobPoll(key) {
+    if (packJobTimers[key]) { clearInterval(packJobTimers[key]); delete packJobTimers[key]; }
+  }
+
+  function resolvePackAgentPrefs() {
+    const s = PS.S.settings || {};
+    const orcaInfo = (PS.S.cutEnv || {}).orca || { installed: false, agents: [] };
+    const rawBackend = (s.packAgentBackend || 'inherit_cut').toLowerCase();
+    const cutBackend = (s.cutAgentBackend || 'inherit').toLowerCase();
+    let label = '';
+    if (rawBackend === 'inherit_cut') {
+      label = cutBackend !== 'inherit'
+        ? `${cutBackend}${s.packAgentModel || s.cutAgentModel ? ' / ' + (s.packAgentModel || s.cutAgentModel) : ''}`
+        : `跟随全局 (${s.aiBackend || 'gemini'})`;
+    } else if (rawBackend === 'inherit') {
+      label = `跟随全局 (${s.aiBackend || 'gemini'})`;
+    } else {
+      label = `${rawBackend}${s.packAgentModel ? ' / ' + s.packAgentModel : ''}`;
+    }
+    const rawDm = (s.packAgentDispatchMode || 'inherit_cut').toLowerCase();
+    const effDm = rawDm === 'inherit_cut' ? (s.cutAgentDispatchMode || 'orca') : rawDm;
+    const defaultDispatch = effDm === 'orca' && orcaInfo.installed ? 'orca' : 'cli';
+    const rawOa = s.packAgentOrcaAgent || 'inherit_cut';
+    const defaultOrcaAgent = rawOa === 'inherit_cut' ? (s.cutAgentOrcaAgent || orcaInfo.agents?.[0]?.id || 'antigravity') : rawOa;
+    return { label, defaultDispatch, defaultOrcaAgent, orcaInfo };
+  }
+
+  function getPackState(ep, kind) {
+    return ((ep?.publishJson || {}).agent_pack || {})[kind] || {};
+  }
+
+  function getPackPresets(kind) {
+    const all = (PS.S.settings || {}).packPromptPresets;
+    if (all && typeof all === 'object' && Array.isArray(all[kind])) return all[kind];
+    return [];
+  }
+
+  function buildPlatformsSummaryClient() {
+    return PS.activePlats().map(pid => {
+      const p = PS.PLATFORMS[pid] || { name: pid };
+      const def = {
+        douyin: { lang: 'zh', format: 'video' }, xhs: { lang: 'zh', format: 'video' },
+        bilibili: { lang: 'zh', format: 'video' }, channels: { lang: 'zh', format: 'video' },
+        youtube: { lang: 'zh', format: 'video' }, wechat: { lang: 'zh', format: 'image_text' },
+        instagram: { lang: 'en', format: 'image_text' }, meta: { lang: 'en', format: 'image_text' },
+        tiktok: { lang: 'en', format: 'image_text' }, linkedin: { lang: 'en', format: 'text' },
+        x: { lang: 'en', format: 'text' }, threads: { lang: 'en', format: 'text' },
+      }[pid] || { lang: 'en', format: 'text' };
+      const st = ((PS.S.settings || {}).platformStrategy || {})[pid] || def;
+      const lang = st.lang || def.lang;
+      const fmt = st.format || def.format;
+      const lTxt = lang === 'en' ? 'EN 英文' : lang === 'bilingual' ? '中英双语' : 'ZH 中文';
+      const fTxt = fmt === 'video' ? '视频' : fmt === 'image_text' ? '图文（不传中文视频）' : '纯文字（不传视频）';
+      return `- ${pid}（${p.name}）：语言=${lTxt}；载体=${fTxt}`;
+    }).join('\n');
+  }
+
+  function fillPackPromptTemplate(kind, tpl, ep, extra) {
+    const meta = PACK_KIND_UI[kind];
+    let out = String(tpl || '').trim() || PACK_DEFAULT_TPLS[kind];
+    const ex = extra || {};
+    const epFolder = (ep.publishJson || {}).folder || '';
+    const uploadDir = ex.upload_dir || (epFolder ? `${epFolder.replace(/[\\/]$/, '')}/final/上传` : 'final/上传');
+    const map = {
+      video_path: ex.video_path || ep.videoPath || '（暂无本地成片路径，请结合口播原文创作）',
+      title: ex.title || ep.publishJson?.title || ep.title || '',
+      cover_headline: ex.cover_headline || document.getElementById('covHeadlineIn')?.value?.trim() || ep.publishJson?.cover_headline || ep.publishJson?.title || ep.title || '',
+      cover_subtitle: ex.cover_subtitle || document.getElementById('covSubtitleIn')?.value?.trim() || '无',
+      platforms_summary: ex.platforms_summary || buildPlatformsSummaryClient(),
+      upload_dir: uploadDir,
+      script_path: ex.script_path || (epFolder ? `${epFolder.replace(/[\\/]$/, '')}/analysis/口播原文与背景.md` : 'analysis/口播原文与背景.md'),
+      doc_path: ex.doc_path || '',
+    };
+    Object.entries(map).forEach(([k, v]) => {
+      out = out.split(`{{${k}}}`).join(String(v || ''));
+      out = out.split(`\${${k}}`).join(String(v || ''));
+    });
+    return out;
+  }
+
+  function packStatusBadge(ep, kind) {
+    const st = getPackState(ep, kind);
+    const key = pKey(ep.id, kind);
+    const job = packActiveJobs[key];
+    if (job?.state === 'running' || st.status === 'running' || st.status === 'waiting_output') {
+      return '<span class="pill accent" style="font-size:10.5px;padding:1px 7px">● Agent 执行中</span>';
+    }
+    if (st.status === 'done') {
+      return '<span class="pill good" style="font-size:10.5px;padding:1px 7px">✓ 已完成</span>';
+    }
+    return '';
+  }
+
+  function renderPackAgentPanel(ep, kind) {
+    const key = pKey(ep.id, kind);
+    const st = getPackState(ep, kind);
+    const job = packActiveJobs[key];
+    const isRunning = st.status === 'running' || st.status === 'waiting_output' || job?.state === 'running';
+    const isOpen = !!packOpenPanels[key] || isRunning;
+    if (!isOpen) return '';
+
+    const meta = PACK_KIND_UI[kind];
+    const prefs = resolvePackAgentPrefs();
+    const presets = getPackPresets(kind);
+    const defTpl = String((PS.S.settings || {})[meta.cfgKey] || '').trim() || PACK_DEFAULT_TPLS[kind];
+    const promptVal = packDraftOverrides[key] !== undefined
+      ? packDraftOverrides[key]
+      : (st.promptDraft || fillPackPromptTemplate(kind, defTpl, ep));
+    const promptVisible = !!packPromptVisible[key];
+    const promptLen = String(promptVal || '').replace(/\s/g, '').length;
+
+    return `<div class="card stack tight" data-pack-panel="${kind}" style="margin-top:6px;padding:13px 15px;border:1px solid color-mix(in srgb,var(--accent) 32%,var(--line-soft));background:color-mix(in srgb,var(--accent-soft) 18%,var(--surface))">
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <span class="pill accent" style="font-size:11px">${meta.label} · Agent 审核台</span>
+        ${isRunning ? '<span class="pill accent" style="font-size:11px">● 正在执行（自动监测落盘）</span>' : st.status === 'done' ? '<span class="pill good" style="font-size:11px">✓ 已验收并入库</span>' : '<span class="sub" style="font-size:11.5px">默认不调用 Skill · 自主发挥</span>'}
+        <span class="grow"></span>
+        ${presets.length ? `<select data-pack-preset="${kind}" style="width:185px;font-size:12px"><option value="">使用设置默认模板</option>${presets.map((pr, idx) => `<option value="${idx}">${PS.esc(pr.name || `复现模板 ${idx + 1}`)}</option>`).join('')}</select>` : ''}
+        <a class="btn ghost s" href="#settings/pack-prompt" style="font-size:11.5px">去设置改模板 ⚙</a>
+        <button type="button" class="btn ghost s" data-pack-close="${kind}" style="font-size:11.5px">收起</button>
+      </div>
+
+      <div class="row" style="flex-wrap:wrap;gap:8px;padding:7px 10px;border-radius:8px;background:var(--sunk)">
+        <span class="sub" style="font-size:12px">${promptVisible ? `当前提示词（${promptLen} 字）` : `提示词已按模板填好 · ${promptLen} 字（已隐藏，可直接派发）`}</span>
+        <span class="grow"></span>
+        <button type="button" class="btn ghost s" data-pack-toggle-prompt="${kind}" style="font-size:11.5px">${promptVisible ? '隐藏提示词' : '展开查看 / 微调'}</button>
+      </div>
+
+      <div class="stack tight" ${promptVisible ? '' : 'hidden'}>
+        <textarea data-pack-prompt="${kind}" rows="6" style="font-size:12.5px;line-height:1.6" placeholder="审核或微调发给 Agent 的提示词…">${PS.esc(promptVal)}</textarea>
+
+        <details class="sub">
+          <summary style="cursor:pointer;font-size:11.5px">查看系统自动附加的「落盘与衔接约定」（仅约定输出路径与回调，绝不限制 Agent 审美或调用 Skill）</summary>
+          <pre class="codebox" style="margin-top:6px;font-size:11px;white-space:pre-wrap">${PS.esc(st.couplingFooter || '展开或点击「刷新提示词」后自动生成精确的落盘路径、JSON 格式与回调地址。')}</pre>
+        </details>
+      </div>
+
+      <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+        <button type="button" class="btn s" data-pack-refresh="${kind}">刷新提示词</button>
+        <select data-pack-dispatch-sel="${kind}" style="width:230px;font-size:12px">
+          ${prefs.orcaInfo.installed ? `
+            <option value="orca:antigravity" ${prefs.defaultDispatch === 'orca' && prefs.defaultOrcaAgent === 'antigravity' ? 'selected' : ''}>Orca 新对话 · Antigravity（推荐）</option>
+            <option value="orca:codex" ${prefs.defaultDispatch === 'orca' && prefs.defaultOrcaAgent === 'codex' ? 'selected' : ''}>Orca 新对话 · Codex</option>
+            ${(prefs.orcaInfo.agents || []).filter(a => !['antigravity', 'codex'].includes(a.id)).map(a => `<option value="orca:${PS.esc(a.id)}" ${prefs.defaultDispatch === 'orca' && prefs.defaultOrcaAgent === a.id ? 'selected' : ''}>Orca 新对话 · ${PS.esc(a.label)}</option>`).join('')}
+          ` : ''}
+          <option value="cli" ${prefs.defaultDispatch === 'cli' ? 'selected' : ''}>后台持久化 CLI（${PS.esc(prefs.label)}）</option>
+        </select>
+        <span class="grow"></span>
+        <button type="button" class="btn s" data-pack-copy-prompt="${kind}">${PS.icon('copy', 'sm')}仅复制完整提示词</button>
+        <button type="button" class="btn primary s" data-pack-dispatch="${kind}">${PS.icon('spark', 'sm')}${isRunning ? '重新派发给 Agent' : '审核通过 · 交给 Agent 执行'}</button>
+      </div>
+
+      ${job ? `
+        <div class="card stack tight" style="padding:10px 12px;border-color:${job.state === 'failed' ? 'var(--hot)' : job.state === 'done' ? 'var(--good)' : 'var(--accent)'}">
+          <div class="row">
+            <span class="pill ${job.state === 'done' ? 'good' : job.state === 'failed' ? 'warn' : 'accent'}">${job.state === 'running' ? '● 执行中…' : job.state === 'done' ? '✓ 已完成' : '✕ 失败'}</span>
+            <b style="font-size:12.5px">${PS.esc(job.title)}</b>
+            <span class="grow"></span>
+            ${job.state !== 'running' ? `<button type="button" class="btn ghost s" data-pack-clear-job="${kind}">收起日志</button>` : ''}
+          </div>
+          <pre class="codebox" id="packJobLog_${kind}" style="max-height:170px;font-size:11.5px">${PS.esc((job.logs || []).join('\n'))}</pre>
+        </div>
+      ` : ''}
+
+      ${(isRunning || st.sessionId || st.epDir) ? `
+        <div class="stack tight" style="padding:9px 11px;border-radius:9px;background:var(--sunk)">
+          <div class="row" style="flex-wrap:wrap;gap:6px">
+            <span class="sub" style="font-size:11.5px">${st.backend ? `引擎：${PS.esc(st.backend)}` : '等待派发'}</span>
+            <span class="grow"></span>
+            <button type="button" class="btn s" data-pack-poll="${kind}">🔄 立即检测结果并入库</button>
+            ${st.epDir ? `<button type="button" class="btn s" data-pack-open-dir="${kind}">📂 打开工程目录</button>` : ''}
+          </div>
+          ${st.sessionId ? `
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <div class="min0 grow">
+                <div class="sub mono clip1" style="font-size:11px">会话 ID：${PS.esc(st.sessionId)}</div>
+                ${st.resumeCmd ? `<div class="sub mono clip1" style="font-size:10.5px">恢复命令：${PS.esc(st.resumeCmd)}</div>` : ''}
+              </div>
+              <button type="button" class="btn ghost s" data-pack-copy-sid="${kind}" style="font-size:11px">${PS.icon('copy', 'sm')}复制恢复命令</button>
+            </div>
+            <div class="row" style="gap:6px">
+              <input type="text" data-pack-rev-in="${kind}" class="grow" style="font-size:12px" placeholder="想让 Agent 按这个方向微调？输入一句话直接追发给同一条会话…">
+              <button type="button" class="btn primary s" data-pack-rev-send="${kind}">追发修改意见</button>
+            </div>
+          ` : ''}
+        </div>
+      ` : ''}
+    </div>`;
+  }
+
   function pubEpisodes(includeArchived = false) {
     const all = PS.backendOnline
       ? (Array.isArray(PS.S.publishEpisodes) ? PS.S.publishEpisodes : [])
@@ -179,12 +517,29 @@
         </details>
 
         <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
+          <div class="row" style="flex-wrap:wrap;gap:8px;padding:9px 12px;border-radius:10px;background:color-mix(in srgb,var(--accent-soft) 32%,var(--sunk))">
+            <span class="pill accent" style="font-size:11px">Agent 全权包装</span>
+            <b style="font-size:13px">一次统筹标题 + 3 比例封面 + 分平台文案（视觉与语气高度统一）</b>
+            ${packStatusBadge(ep, 'all')}
+            <span class="grow"></span>
+            <button type="button" class="btn ghost s" data-open-pack-prompt="all">📝 提示词</button>
+            <button type="button" class="btn primary s" data-toggle-pack-agent="all">${PS.icon('spark', 'sm')}${packOpenPanels[pKey(ep.id, 'all')] ? '收起三合一审核台' : '🚀 一键三合一交给 Agent'}</button>
+          </div>
+          ${renderPackAgentPanel(ep, 'all')}
+        </div>
+
+        <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
           <div class="row" style="flex-wrap:wrap;gap:8px">
             <b style="font-size:13.5px">① 选标题 · 6 个不同动机备选（反差 / 冲突 / 数字 / 场景 / 悬念 / 结果）</b>
+            ${packStatusBadge(ep, 'titles')}
             <span class="sub" style="font-size:12px">自动读取你的口播逐字稿或稿件，每条标明点击动机与推荐封面大字</span>
             <span class="grow"></span>
-            <button class="btn primary s" id="genTitlesBtn">${PS.icon('spark', 'sm')}AI 生成 6 个动机标题</button>
+            <button type="button" class="btn s" id="editMainTitleBtn">✏️ 编辑主标题</button>
+            <button type="button" class="btn ghost s" data-open-pack-prompt="titles">📝 提示词</button>
+            <button type="button" class="btn primary s" data-toggle-pack-agent="titles">${PS.icon('spark', 'sm')}Agent 全权起标题</button>
+            <button class="btn s" id="genTitlesBtn">⚡ 快速生成 6 动机标题</button>
           </div>
+          ${renderPackAgentPanel(ep, 'titles')}
           ${(ep.publishJson?.title_candidates || []).length ? `
             <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(275px,1fr));gap:10px">
               ${(ep.publishJson.title_candidates || []).map((c, idx) => {
@@ -193,6 +548,7 @@
                   <div class="row" style="gap:6px">
                     <span class="pill ${picked ? 'accent' : 'info'}" style="font-size:11px;padding:1px 7px">${PS.esc(c.motive || `角度 ${idx + 1}`)}</span>
                     <span class="grow"></span>
+                    <button type="button" class="btn ghost s" data-edit-title-cand="${idx}" style="padding:2px 7px;font-size:11px">✏️ 改后采用</button>
                     <button type="button" class="btn s ${picked ? 'good' : 'primary'}" data-pick-title="${idx}">${picked ? '✓ 当前已选' : '采用这个标题'}</button>
                   </div>
                   <div style="font-size:14px;font-weight:700;line-height:1.4">${PS.esc(c.title)}</div>
@@ -207,44 +563,63 @@
         <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
           <div class="row" style="flex-wrap:wrap;gap:8px">
             <b style="font-size:13.5px">② 封面工坊 · 一键生成 3 比例封面（9:16 竖 / 4:3 横 / 16:9 横）</b>
+            ${packStatusBadge(ep, 'covers')}
             <span class="sub" style="font-size:12px">自动保存到 <code>final/上传/</code>，不用跳去 Canva / PS</span>
             <span class="grow"></span>
+            <button type="button" class="btn ghost s" data-open-pack-prompt="covers">📝 提示词</button>
+            <button type="button" class="btn primary s" data-toggle-pack-agent="covers">${PS.icon('spark', 'sm')}Agent 全权做封面</button>
             <button class="btn s" id="genCoverLocalBtn">⚡ 1 秒本地抽帧出 3 张封面</button>
-            <button class="btn primary s" id="genCoverAgentBtn" title="优先用 Vision 人脸打分挑帧 + Codex image_gen 出棚拍级 3:4 / 4:3 并自动垫出 16:9">${PS.icon('spark', 'sm')}棚拍级精做封面（Vision + image_gen）</button>
+            <button class="btn s" id="genCoverAgentBtn" title="优先用 Vision 人脸打分挑帧 + Codex image_gen 出棚拍级 3:4 / 4:3 并自动垫出 16:9">棚拍级精做封面</button>
           </div>
           <div class="sys-2col">
             <input type="text" id="covHeadlineIn" value="${PS.esc(ep.publishJson?.cover_headline || ep.publishJson?.title || ep.title || '')}" placeholder="封面主标题（大字，建议 12–24 字）">
             <input type="text" id="covSubtitleIn" value="" placeholder="可选副标题 / 卖点标签（如：全流程开源 · 零 API 费）">
           </div>
-          ${(ep.coverVPath || ep.coverHPath || ep.publishJson?.cover_169_path) ? `
-            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-top:4px">
-              ${[
-                ['3:4 竖封面（抖音/视频号）', ep.publishJson?.cover_v_path || ep.coverVPath],
-                ['4:3 横封面（小红书/抖音）', ep.publishJson?.cover_h_path || ep.coverHPath],
-                ['16:9 封面（B站/YouTube）', ep.publishJson?.cover_169_path || ep.coverHPath],
-              ].filter(([, p]) => !!p).map(([label, p]) => `<div class="card stack tight" style="padding:8px;background:var(--sunk);border:0">
-                <span class="sub" style="font-size:11px;font-weight:600">${label}</span>
-                <img src="/api/media/stream?path=${encodeURIComponent(p)}&t=${Date.now()}" alt="${label}" style="width:100%;height:175px;object-fit:contain;border-radius:7px;background:#111" onerror="this.style.display='none'">
+          ${renderPackAgentPanel(ep, 'covers')}
+          ${(() => {
+            const stamp = Date.now();
+            const coverItems = [
+              ['3:4 竖封面（抖音/视频号）', ep.publishJson?.cover_v_path || ep.coverVPath],
+              ['4:3 横封面（小红书/抖音）', ep.publishJson?.cover_h_path || ep.coverHPath],
+              ['16:9 封面（B站/YouTube）', ep.publishJson?.cover_169_path || ep.coverHPath],
+            ].filter(([, p]) => !!p).map(([label, p]) => ({
+              label,
+              path: p,
+              url: `/api/media/stream?path=${encodeURIComponent(p)}&t=${stamp}`,
+            }));
+            if (!coverItems.length) return '';
+            return `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-top:4px">
+              ${coverItems.map((it, idx) => `<div class="card stack tight" style="padding:8px;background:var(--sunk);border:0">
+                <div class="row" style="gap:6px">
+                  <span class="sub" style="font-size:11px;font-weight:600">${it.label}</span>
+                  <span class="grow"></span>
+                  <button type="button" class="btn ghost s" data-zoom-cover="${idx}" style="padding:1px 6px;font-size:11px">🔍 放大</button>
+                </div>
+                <img src="${it.url}" alt="${it.label}" data-zoom-cover="${idx}" title="点击放大查看原图" style="width:100%;height:175px;object-fit:contain;border-radius:7px;background:#111;cursor:zoom-in" onerror="this.style.display='none'">
               </div>`).join('')}
-            </div>
-          ` : ''}
+            </div>`;
+          })()}
         </div>
 
         <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
           <div class="row" style="flex-wrap:wrap;gap:8px">
             <b style="font-size:13.5px">③ 分平台语言 & 载体策略（当前已启用 ${PS.activePlats().length} 个平台）</b>
+            ${packStatusBadge(ep, 'copy')}
             <span class="sub" style="font-size:12px">点击小标签可自由切 <code>ZH / EN / 双语</code> 和 <code>🎬 视频 / 🖼️ 图文 / 📝 纯文字</code>（海外图文/文字绝不误传中文口播视频）</span>
             <span class="grow"></span>
-            <button class="btn s" id="localizeCopyBtn2">${PS.icon('spark', 'sm')}AI 按策略生成各平台内容</button>
+            <button type="button" class="btn ghost s" data-open-pack-prompt="copy">📝 提示词</button>
+            <button type="button" class="btn primary s" data-toggle-pack-agent="copy">${PS.icon('spark', 'sm')}Agent 全权写各平台文案</button>
+            <button class="btn s" id="localizeCopyBtn2">⚡ AI 快速按策略适配</button>
           </div>
+          ${renderPackAgentPanel(ep, 'copy')}
           ${ep.publishJson?.en_card_path ? `<div class="row" style="padding:9px 12px;border-radius:10px;background:var(--sunk);gap:12px">
-            <img src="/api/media/stream?path=${encodeURIComponent(ep.publishJson.en_card_path)}&t=${Date.now()}" alt="English Visual Card" style="width:68px;height:85px;object-fit:cover;border-radius:7px;background:#111;flex:none">
+            <img src="/api/media/stream?path=${encodeURIComponent(ep.publishJson.en_card_path)}&t=${Date.now()}" alt="English Visual Card" data-zoom-cover="en_card" title="点击放大查看英文图文卡" style="width:68px;height:85px;object-fit:cover;border-radius:7px;background:#111;flex:none;cursor:zoom-in">
             <div class="min0 grow">
-              <div class="row" style="gap:6px"><span class="pill accent">EN 图文卡 ✓</span><b style="font-size:13px">已自动生成纯英文杂志图文卡片（供 IG / Meta 独立发布，不含中文口播）</b></div>
+              <div class="row" style="gap:6px"><span class="pill accent">EN 图文卡 ✓</span><b style="font-size:13px">已自动生成纯英文杂志图文卡片（供 IG / Meta 独立发布，不含中文口播）</b><span class="grow"></span><button type="button" class="btn ghost s" data-zoom-cover="en_card" style="padding:2px 8px;font-size:11.5px">🔍 放大查看</button></div>
               <div class="sub mono clip1" style="font-size:11px;margin-top:4px">${PS.esc(ep.publishJson.en_card_path)}</div>
             </div>
           </div>` : ''}
-          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(275px,1fr));gap:10px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px">
             ${PS.activePlats().map(pid => {
               const p = PS.PLATFORMS[pid];
               const pCopy = (ep.publishJson?.platforms || {})[pid];
@@ -261,6 +636,39 @@
               const curFmt = savedStrat.format || defStrat.format;
               const langLabel = curLang === 'en' ? 'EN 英文' : curLang === 'bilingual' ? '双语' : 'ZH 中文';
               const fmtLabel = curFmt === 'video' ? '🎬 视频' : curFmt === 'image_text' ? '🖼️ 图文' : '📝 纯文字';
+              const curTitle = pCopy?.title || ep.publishJson?.title || ep.title || '';
+              const curDesc = pCopy?.description || ep.publishJson?.description || '';
+              const curTags = (pCopy?.tags || []).map(t => `#${String(t).replace(/^#/, '')}`).join(' ');
+              const isEditing = !!packEditingPlats[pKey(ep.id, pid)];
+              if (isEditing) {
+                return `<div class="card stack tight" style="grid-column:1 / -1;padding:14px 16px;background:var(--surface);border:1.5px solid var(--accent)">
+                  <div class="row" style="gap:6px;flex-wrap:wrap">
+                    ${PS.plogo(pid, 18)}<b style="font-size:13.5px">编辑 ${p.name} 文案</b>
+                    <span class="pill accent" style="font-size:10.5px;padding:1px 6px">${langLabel}</span>
+                    <span class="pill" style="font-size:10.5px;padding:1px 6px">${fmtLabel}</span>
+                    <span class="grow"></span>
+                    <span class="sub" style="font-size:11.5px">保存后自动同步 SQLite、publish.json 与 文案.txt</span>
+                  </div>
+                  <div>
+                    <div class="row" style="margin-bottom:4px"><label class="sub" style="font-size:12px">标题</label><span class="grow"></span><span class="sub mono" data-ed-tcnt="${pid}" style="font-size:11px">${curTitle.length} 字</span></div>
+                    <input type="text" data-ed-title="${pid}" value="${PS.esc(curTitle)}" placeholder="输入平台标题">
+                  </div>
+                  <div>
+                    <div class="row" style="margin-bottom:4px"><label class="sub" style="font-size:12px">正文 / 简介</label><span class="grow"></span><span class="sub mono" data-ed-dcnt="${pid}" style="font-size:11px">${curDesc.length} 字</span></div>
+                    <textarea rows="7" data-ed-desc="${pid}" style="font-size:13px;line-height:1.65" placeholder="输入平台正文或简介">${PS.esc(curDesc)}</textarea>
+                  </div>
+                  <div>
+                    <label class="sub" style="display:block;margin-bottom:4px;font-size:12px">话题标签（空格或逗号分隔，带不带 # 均可）</label>
+                    <input type="text" class="mono" data-ed-tags="${pid}" value="${PS.esc(curTags)}" placeholder="#AI工作台 #一人公司 #开源项目">
+                  </div>
+                  <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+                    <label class="row" style="gap:6px;cursor:pointer;font-size:12px"><input type="checkbox" data-ed-deftags="${pid}"> 将这组话题保存为「${PS.esc(p.name)}」默认固定话题</label>
+                    <span class="grow"></span>
+                    <button type="button" class="btn s" data-cancel-plat="${pid}">取消</button>
+                    <button type="button" class="btn primary s" data-save-plat="${pid}">💾 保存并同步 文案.txt</button>
+                  </div>
+                </div>`;
+              }
               return `<div class="card stack tight" style="padding:11px 13px;background:var(--sunk);border:0">
                 <div class="row" style="gap:5px;flex-wrap:wrap">
                   ${PS.plogo(pid, 18)}<b style="font-size:13px">${p.name}</b>
@@ -268,11 +676,11 @@
                   <button type="button" class="pill" data-tog-fmt="${pid}" title="点击切换该平台载体：视频 / 图文 / 纯文字（选图文或纯文字时绝不上传中文口播视频）" style="font-size:10.5px;padding:1px 6px;border:0;cursor:pointer">${fmtLabel}</button>
                   <span class="grow"></span>
                   <button type="button" class="btn ghost s" data-copy-plat="${pid}" title="一键复制该平台标题、正文与话题" style="padding:2px 7px;font-size:11px">复制</button>
-                  <button type="button" class="btn ghost s" data-edit-plat="${pid}" title="直接修改该平台标题、正文与话题并同步落盘 文案.txt" style="padding:2px 7px;font-size:11px">编辑</button>
+                  <button type="button" class="btn s" data-edit-plat="${pid}" title="直接在当前卡片展开编辑该平台标题、正文与话题" style="padding:2px 8px;font-size:11px">✏️ 编辑</button>
                   ${pCopy ? '<span class="pill good" style="font-size:10px;padding:1px 5px">已适配</span>' : '<span class="sub" style="font-size:10.5px">原稿</span>'}
                 </div>
-                <div style="font-size:12.5px;font-weight:600;line-height:1.4">${PS.esc(pCopy?.title || ep.publishJson?.title || ep.title || '')}</div>
-                <div class="sub clip2" style="font-size:12px;line-height:1.5">${PS.esc(pCopy?.description || ep.publishJson?.description || '点击「AI 按策略生成各平台内容」自动改写')}</div>
+                <div style="font-size:12.5px;font-weight:600;line-height:1.4;cursor:pointer" data-edit-plat="${pid}" title="点击直接编辑文案">${PS.esc(curTitle)}</div>
+                <div class="sub" data-edit-plat="${pid}" title="点击直接编辑文案" style="font-size:12px;line-height:1.6;white-space:pre-wrap;max-height:130px;overflow-y:auto;cursor:pointer">${PS.esc(curDesc || '点击「编辑」或「AI 快速按策略适配」填写')}</div>
                 ${(pCopy?.tags || []).length ? `<div class="sub mono clip1" style="font-size:11px;color:var(--accent)">${pCopy.tags.map(t => `#${PS.esc(t)}`).join(' ')}</div>` : ''}
               </div>`;
             }).join('')}
@@ -294,6 +702,7 @@
           <p>出厂包装工位：选好 6 动机标题、生成 3 比例封面、按各平台策略适配中英文文案，准备好后一步进入「一键填表发布」。</p>
         </div>
         <div class="acts">
+          <a class="btn s" href="#settings/pack-prompt">📝 包装提示词模板 ⚙</a>
           <button class="btn" id="rescanProj">${PS.icon('refresh', 'sm')}重新扫描目录</button>
           ${ep ? `<button class="btn primary" id="localizeCopyBtn">${PS.icon('spark', 'sm')}一键分平台适配文案（含中译英）</button>` : ''}
           <a class="btn" href="#pub-confirm">2. 一键填表发布 ›</a>
@@ -342,45 +751,79 @@
       PS.toast(`已复制 ${PS.PLATFORMS[pid]?.name || pid} 标题、正文与话题 ✓`, 'good');
     });
     main.querySelectorAll('[data-edit-plat]').forEach(b => b.onclick = () => {
+      if (!ep) return;
       const pid = b.dataset.editPlat;
-      const pName = PS.PLATFORMS[pid]?.name || pid;
-      const pCopy = (ep.publishJson?.platforms || {})[pid] || {};
-      const curTitle = pCopy.title || ep.publishJson?.title || ep.title || '';
-      const curDesc = pCopy.description || ep.publishJson?.description || '';
-      const curTags = (pCopy.tags || []).map(x => `#${String(x).replace(/^#/, '')}`).join(' ');
-      PS.modal({
-        title: `编辑 ${pName} 发布文案（保存后自动同步 文案.txt）`,
-        wide: true,
-        body: `<div class="stack">
-          <div><label class="sub" style="display:block;margin-bottom:4px">标题</label><input type="text" id="edPlatTitle" value="${PS.esc(curTitle)}"></div>
-          <div><label class="sub" style="display:block;margin-bottom:4px">正文 / 简介</label><textarea id="edPlatDesc" rows="5">${PS.esc(curDesc)}</textarea></div>
-          <div><label class="sub" style="display:block;margin-bottom:4px">话题标签（空格或逗号分隔，带不带 # 均可）</label><input type="text" id="edPlatTags" class="mono" value="${PS.esc(curTags)}" placeholder="#AI工作台 #一人公司 #开源项目"></div>
-          <label class="row" style="gap:6px;cursor:pointer;font-size:12.5px"><input type="checkbox" id="edSaveDefTags"> 将这组话题保存为「${PS.esc(pName)}」默认固定话题（下期自动带出）</label>
-        </div>`,
-        foot: `<button class="btn" data-close>取消</button><button class="btn primary" id="edPlatSave">保存并同步 文案.txt</button>`,
-        onOpen(mb, close) {
-          mb.querySelector('#edPlatSave').onclick = async () => {
-            const rawTags = mb.querySelector('#edPlatTags').value.trim();
-            const tagsArr = rawTags ? rawTags.split(/[\s,，]+/).map(x => x.replace(/^#/, '').trim()).filter(Boolean) : [];
-            try {
-              const res = await PS.api('PATCH', `/api/publish/${ep.id}/platform-copy`, {
-                platform: pid,
-                title: mb.querySelector('#edPlatTitle').value.trim(),
-                description: mb.querySelector('#edPlatDesc').value.trim(),
-                tags: tagsArr,
-                save_default_tags: !!mb.querySelector('#edSaveDefTags').checked,
-              });
-              applyPubRes(res);
-              close();
-              PS.toast(`${pName} 文案已保存并落盘 文案.txt ✓`, 'good');
-              PS.pages['pub-pack']();
-            } catch (err) {
-              PS.toast(err.message || '保存失败', 'warn');
-            }
-          };
-        },
-      });
+      packEditingPlats[pKey(ep.id, pid)] = true;
+      PS.pages['pub-pack']();
+      setTimeout(() => {
+        const el = document.querySelector(`[data-ed-desc="${pid}"]`);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 40);
     });
+    main.querySelectorAll('[data-cancel-plat]').forEach(b => b.onclick = () => {
+      if (!ep) return;
+      delete packEditingPlats[pKey(ep.id, b.dataset.cancelPlat)];
+      PS.pages['pub-pack']();
+    });
+    main.querySelectorAll('[data-ed-title]').forEach(inp => inp.oninput = () => {
+      const cnt = main.querySelector(`[data-ed-tcnt="${inp.dataset.edTitle}"]`);
+      if (cnt) cnt.textContent = `${inp.value.length} 字`;
+    });
+    main.querySelectorAll('[data-ed-desc]').forEach(ta => ta.oninput = () => {
+      const cnt = main.querySelector(`[data-ed-dcnt="${ta.dataset.edDesc}"]`);
+      if (cnt) cnt.textContent = `${ta.value.length} 字`;
+    });
+    main.querySelectorAll('[data-save-plat]').forEach(btn => btn.onclick = async () => {
+      if (!ep) return;
+      const pid = btn.dataset.savePlat;
+      const pName = PS.PLATFORMS[pid]?.name || pid;
+      const rawTags = (main.querySelector(`[data-ed-tags="${pid}"]`)?.value || '').trim();
+      const tagsArr = rawTags ? rawTags.split(/[\s,，]+/).map(x => x.replace(/^#/, '').trim()).filter(Boolean) : [];
+      btn.disabled = true;
+      try {
+        const res = await PS.api('PATCH', `/api/publish/${ep.id}/platform-copy`, {
+          platform: pid,
+          title: (main.querySelector(`[data-ed-title="${pid}"]`)?.value || '').trim(),
+          description: (main.querySelector(`[data-ed-desc="${pid}"]`)?.value || '').trim(),
+          tags: tagsArr,
+          save_default_tags: !!main.querySelector(`[data-ed-deftags="${pid}"]`)?.checked,
+        });
+        applyPubRes(res);
+        delete packEditingPlats[pKey(ep.id, pid)];
+        PS.toast(`${pName} 文案已保存并落盘 文案.txt ✓`, 'good');
+        PS.pages['pub-pack']();
+      } catch (err) {
+        PS.toast(err.message || '保存失败', 'warn');
+        btn.disabled = false;
+      }
+    });
+    if (ep) {
+      const lbStamp = Date.now();
+      const lbItems = [
+        ['3:4 竖封面（抖音/视频号）', ep.publishJson?.cover_v_path || ep.coverVPath],
+        ['4:3 横封面（小红书/抖音）', ep.publishJson?.cover_h_path || ep.coverHPath],
+        ['16:9 封面（B站/YouTube）', ep.publishJson?.cover_169_path || ep.coverHPath],
+      ].filter(([, p]) => !!p).map(([label, p]) => ({
+        label,
+        path: p,
+        url: `/api/media/stream?path=${encodeURIComponent(p)}&t=${lbStamp}`,
+      }));
+      let enCardLbIdx = -1;
+      if (ep.publishJson?.en_card_path) {
+        enCardLbIdx = lbItems.length;
+        lbItems.push({
+          label: '英文图文卡（IG / Meta / LinkedIn）',
+          path: ep.publishJson.en_card_path,
+          url: `/api/media/stream?path=${encodeURIComponent(ep.publishJson.en_card_path)}&t=${lbStamp}`,
+        });
+      }
+      main.querySelectorAll('[data-zoom-cover]').forEach(el => el.onclick = e => {
+        e.stopPropagation();
+        const raw = el.dataset.zoomCover;
+        const startIdx = raw === 'en_card' ? enCardLbIdx : +raw;
+        if (startIdx >= 0 && lbItems[startIdx]) openCoverLightbox(lbItems, startIdx);
+      });
+    }
     if (main.querySelector('#pkSel')) main.querySelector('#pkSel').onchange = e => { curPubEpId = +e.target.value; PS.pages['pub-pack'](); };
     main.querySelector('#pickPkVideoBtn')?.addEventListener('click', async () => {
       const p = await PS.pickNativePath({ mode: 'file', exts: ['mp4', 'mov', 'mkv'] });
@@ -425,6 +868,44 @@
       } catch (err) {
         PS.toast(err.message || '采用标题失败', 'warn');
       }
+    });
+    const openTitleEditModal = (titleInit, coverInit, modalTitle, indexVal) => {
+      PS.modal({
+        title: modalTitle,
+        body: `<div class="stack">
+          <div><label class="sub" style="display:block;margin-bottom:4px">主标题</label><input type="text" id="edTitleText" value="${PS.esc(titleInit || '')}" placeholder="输入标题"></div>
+          <div><label class="sub" style="display:block;margin-bottom:4px">配套封面大字</label><input type="text" id="edTitleCover" value="${PS.esc(coverInit || '')}" placeholder="输入简短封面大字"></div>
+        </div>`,
+        foot: `<button class="btn" data-close>取消</button><button class="btn primary" id="edTitleSave">保存并采用</button>`,
+        onOpen(mb, close) {
+          mb.querySelector('#edTitleSave').onclick = async () => {
+            const title = mb.querySelector('#edTitleText').value.trim();
+            const cover_text = mb.querySelector('#edTitleCover').value.trim();
+            if (!title) return PS.toast('标题不能为空', 'warn');
+            try {
+              const payload = { title, cover_text };
+              if (indexVal !== undefined && indexVal !== null) payload.index = indexVal;
+              const res = await PS.api('POST', `/api/publish/${ep.id}/pick-title`, payload);
+              applyPubRes(res);
+              if (res.lifecycle) PS.S.lifecycle = res.lifecycle;
+              close();
+              PS.toast(`已更新主标题并同步到封面大字：${res.title.slice(0, 20)} ✓`, 'good');
+              PS.pages['pub-pack']();
+            } catch (err) {
+              PS.toast(err.message || '保存标题失败', 'warn');
+            }
+          };
+        },
+      });
+    };
+    main.querySelector('#editMainTitleBtn')?.addEventListener('click', () => {
+      openTitleEditModal(ep.publishJson?.title || ep.title || '', ep.publishJson?.cover_headline || '', '编辑当前主标题与封面大字', null);
+    });
+    main.querySelectorAll('[data-edit-title-cand]').forEach(b => b.onclick = () => {
+      const idx = +b.dataset.editTitleCand;
+      const c = (ep.publishJson?.title_candidates || [])[idx];
+      if (!c) return;
+      openTitleEditModal(c.title || '', c.cover_text || '', '微调备选标题并采用', idx);
     });
     main.querySelector('#localizeCopyBtn')?.addEventListener('click', e => runLocalize(e.currentTarget));
     main.querySelector('#localizeCopyBtn2')?.addEventListener('click', e => runLocalize(e.currentTarget));
@@ -512,6 +993,270 @@
         btn.disabled = false;
       }
     });
+
+    // ==================== 发布包装 Agent 面板事件绑定（titles / covers / copy / all） ====================
+    if (ep) {
+      const watchPackJob = (kind, job) => {
+        const key = pKey(ep.id, kind);
+        packActiveJobs[key] = job;
+        stopPackJobPoll(key);
+        PS.pages['pub-pack']();
+        packJobTimers[key] = setInterval(async () => {
+          try {
+            const j = await PS.api('GET', `/api/cut/jobs/${job.id}`);
+            packActiveJobs[key] = j;
+            const logEl = document.getElementById(`packJobLog_${kind}`);
+            if (logEl) { logEl.textContent = (j.logs || []).join('\n'); logEl.scrollTop = logEl.scrollHeight; }
+            if (j.state !== 'running') {
+              stopPackJobPoll(key);
+              await PS.syncFromBackend().catch(() => {});
+              if (j.state === 'done') PS.toast(`${j.title} 完成 ✓`, 'good');
+              else PS.toast(j.error || `${PACK_KIND_UI[kind].label} Agent 任务失败`, 'warn');
+              if (location.hash.startsWith('#pub-pack')) PS.pages['pub-pack']();
+            }
+          } catch (_) { stopPackJobPoll(key); }
+        }, 950);
+      };
+
+      const callPackPrepare = async (kind, promptText) => {
+        const res = await PS.api('POST', `/api/publish/${ep.id}/agent-prepare`, {
+          kind,
+          prompt_text: promptText || '',
+          include_coupling_footer: true,
+          headline: main.querySelector('#covHeadlineIn')?.value?.trim() || '',
+          subtitle: main.querySelector('#covSubtitleIn')?.value?.trim() || '',
+        });
+        applyPubRes(res);
+        packDraftOverrides[pKey(ep.id, kind)] = res.workspace?.userPrompt || promptText || '';
+        return res;
+      };
+
+      // 自动监测 Orca / 外部 Agent 落盘
+      stopPackWatch();
+      const watchingKinds = PACK_KINDS.filter(k => {
+        const st = getPackState(ep, k);
+        const key = pKey(ep.id, k);
+        return (st.status === 'running' || st.status === 'waiting_output') && st.epDir && !(packActiveJobs[key]?.state === 'running');
+      });
+      if (watchingKinds.length) {
+        packWatchTimer = setInterval(async () => {
+          if (!location.hash.startsWith('#pub-pack')) { stopPackWatch(); return; }
+          let anyDone = false;
+          for (const k of watchingKinds) {
+            try {
+              const r = await PS.api('GET', `/api/publish/${ep.id}/agent-poll?kind=${k}`);
+              if (r.completed || r.status === 'done') {
+                applyPubRes(r);
+                anyDone = true;
+                PS.toast(`Agent 已完成「${PACK_KIND_UI[k].label}」并自动入库 ✓`, 'good');
+              }
+            } catch (_) {}
+          }
+          if (anyDone) {
+            stopPackWatch();
+            await PS.syncFromBackend().catch(() => {});
+            PS.pages['pub-pack']();
+          }
+        }, 3200);
+      }
+
+      main.querySelectorAll('[data-toggle-pack-agent]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.togglePackAgent;
+        const key = pKey(ep.id, kind);
+        if (packOpenPanels[key]) {
+          packOpenPanels[key] = false;
+          PS.pages['pub-pack']();
+          return;
+        }
+        packOpenPanels[key] = true;
+        const st = getPackState(ep, kind);
+        PS.pages['pub-pack']();
+        if (!st.promptDraft && !st.couplingFooter) {
+          try {
+            await callPackPrepare(kind, '');
+            if (location.hash.startsWith('#pub-pack')) PS.pages['pub-pack']();
+          } catch (err) {
+            PS.toast(err.message || '准备提示词失败', 'warn');
+          }
+        }
+      });
+
+      main.querySelectorAll('[data-open-pack-prompt]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.openPackPrompt;
+        const key = pKey(ep.id, kind);
+        if (packOpenPanels[key] && packPromptVisible[key]) {
+          packPromptVisible[key] = false;
+          PS.pages['pub-pack']();
+          return;
+        }
+        packOpenPanels[key] = true;
+        packPromptVisible[key] = true;
+        const st = getPackState(ep, kind);
+        PS.pages['pub-pack']();
+        if (!st.promptDraft && !st.couplingFooter) {
+          try {
+            await callPackPrepare(kind, '');
+            if (location.hash.startsWith('#pub-pack')) PS.pages['pub-pack']();
+          } catch (err) {
+            PS.toast(err.message || '准备提示词失败', 'warn');
+          }
+        }
+      });
+
+      main.querySelectorAll('[data-pack-close]').forEach(btn => btn.onclick = () => {
+        packOpenPanels[pKey(ep.id, btn.dataset.packClose)] = false;
+        PS.pages['pub-pack']();
+      });
+
+      main.querySelectorAll('[data-pack-toggle-prompt]').forEach(btn => btn.onclick = () => {
+        const key = pKey(ep.id, btn.dataset.packTogglePrompt);
+        packPromptVisible[key] = !packPromptVisible[key];
+        PS.pages['pub-pack']();
+      });
+
+      main.querySelectorAll('[data-pack-prompt]').forEach(ta => ta.oninput = e => {
+        packDraftOverrides[pKey(ep.id, ta.dataset.packPrompt)] = e.currentTarget.value;
+      });
+
+      main.querySelectorAll('[data-pack-preset]').forEach(sel => sel.onchange = () => {
+        const kind = sel.dataset.packPreset;
+        const presets = getPackPresets(kind);
+        const defTpl = String((PS.S.settings || {})[PACK_KIND_UI[kind].cfgKey] || '').trim() || PACK_DEFAULT_TPLS[kind];
+        const tpl = (sel.value !== '' && presets[+sel.value]) ? presets[+sel.value].prompt : defTpl;
+        const filled = fillPackPromptTemplate(kind, tpl, ep);
+        packDraftOverrides[pKey(ep.id, kind)] = filled;
+        const ta = main.querySelector(`[data-pack-prompt="${kind}"]`);
+        if (ta) ta.value = filled;
+      });
+
+      main.querySelectorAll('[data-pack-refresh]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.packRefresh;
+        const sel = main.querySelector(`[data-pack-preset="${kind}"]`);
+        const presets = getPackPresets(kind);
+        const defTpl = String((PS.S.settings || {})[PACK_KIND_UI[kind].cfgKey] || '').trim() || PACK_DEFAULT_TPLS[kind];
+        const tpl = (sel && sel.value !== '' && presets[+sel.value]) ? presets[+sel.value].prompt : defTpl;
+        btn.disabled = true;
+        try {
+          await callPackPrepare(kind, tpl);
+          PS.toast(`已刷新「${PACK_KIND_UI[kind].label}」提示词与落盘路径约定 ✓`, 'good');
+          PS.pages['pub-pack']();
+        } catch (err) {
+          PS.toast(err.message || '刷新失败', 'warn');
+          btn.disabled = false;
+        }
+      });
+
+      main.querySelectorAll('[data-pack-copy-prompt]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.packCopyPrompt;
+        const ta = main.querySelector(`[data-pack-prompt="${kind}"]`);
+        const promptText = (ta?.value || '').trim();
+        try {
+          const res = await callPackPrepare(kind, promptText);
+          await navigator.clipboard?.writeText(res.workspace?.fullPrompt || promptText);
+          PS.toast('已复制完整提示词（含工作台落盘与回调约定） ✓', 'good');
+        } catch (_) {
+          navigator.clipboard?.writeText(promptText);
+          PS.toast('已复制提示词 ✓', 'good');
+        }
+      });
+
+      main.querySelectorAll('[data-pack-dispatch]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.packDispatch;
+        const ta = main.querySelector(`[data-pack-prompt="${kind}"]`);
+        const prompt_text = (ta?.value || '').trim();
+        if (!prompt_text) return PS.toast('提示词不能为空', 'warn');
+        const selVal = main.querySelector(`[data-pack-dispatch-sel="${kind}"]`)?.value || 'cli';
+        const isOrca = selVal.startsWith('orca:');
+        const dispatch_mode = isOrca ? 'orca' : 'cli';
+        const orca_agent = isOrca ? selVal.slice(5) : '';
+        const oldHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.textContent = isOrca ? '正在 Orca 拉起会话…' : '正在派发后台 CLI…';
+        try {
+          const res = await PS.api('POST', `/api/publish/${ep.id}/agent-dispatch`, {
+            kind,
+            prompt_text,
+            include_coupling_footer: true,
+            headline: main.querySelector('#covHeadlineIn')?.value?.trim() || '',
+            subtitle: main.querySelector('#covSubtitleIn')?.value?.trim() || '',
+            dispatch_mode,
+            orca_agent,
+            focus_orca: true,
+          });
+          applyPubRes(res);
+          packOpenPanels[pKey(ep.id, kind)] = true;
+          if (res.transport === 'orca') {
+            PS.toast(`已在 Orca 开启「${PACK_KIND_UI[kind].label}」会话（${orca_agent}），落盘后自动入库 ✓`, 'good');
+            PS.pages['pub-pack']();
+          } else if (res.job) {
+            watchPackJob(kind, res.job);
+          } else {
+            PS.pages['pub-pack']();
+          }
+        } catch (err) {
+          PS.toast(err.message || '派发失败', 'warn');
+          btn.disabled = false;
+          btn.innerHTML = oldHtml;
+        }
+      });
+
+      main.querySelectorAll('[data-pack-clear-job]').forEach(btn => btn.onclick = () => {
+        delete packActiveJobs[pKey(ep.id, btn.dataset.packClearJob)];
+        PS.pages['pub-pack']();
+      });
+
+      main.querySelectorAll('[data-pack-poll]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.packPoll;
+        btn.disabled = true;
+        try {
+          const r = await PS.api('GET', `/api/publish/${ep.id}/agent-poll?kind=${kind}&force=true`);
+          applyPubRes(r);
+          if (r.completed || r.status === 'done') {
+            await PS.syncFromBackend().catch(() => {});
+            PS.toast(`已检测到「${PACK_KIND_UI[kind].label}」产出并自动入库 ✓`, 'good');
+          } else if (r.writing) {
+            PS.toast('检测到文件正在写入中，请稍候几秒再试', 'info');
+          } else {
+            PS.toast(r.error || '暂未在约定目录检测到新产出文件，Agent 可能仍在执行中', 'warn');
+          }
+          PS.pages['pub-pack']();
+        } catch (err) {
+          PS.toast(err.message || '检测失败', 'warn');
+          btn.disabled = false;
+        }
+      });
+
+      main.querySelectorAll('[data-pack-open-dir]').forEach(btn => btn.onclick = () => {
+        const st = getPackState(ep, btn.dataset.packOpenDir);
+        if (st.epDir) PS.api('POST', '/api/system/open-folder', { path: st.epDir }).catch(() => {});
+      });
+
+      main.querySelectorAll('[data-pack-copy-sid]').forEach(btn => btn.onclick = () => {
+        const st = getPackState(ep, btn.dataset.packCopySid);
+        const txt = st.resumeCmd || st.sessionId || '';
+        if (txt) { navigator.clipboard?.writeText(txt); PS.toast('已复制会话恢复命令 ✓', 'good'); }
+      });
+
+      main.querySelectorAll('[data-pack-rev-send]').forEach(btn => btn.onclick = async () => {
+        const kind = btn.dataset.packRevSend;
+        const inp = main.querySelector(`[data-pack-rev-in="${kind}"]`);
+        const note = (inp?.value || '').trim();
+        if (!note) return PS.toast('请输入你想让 Agent 微调的修改意见', 'warn');
+        btn.disabled = true;
+        try {
+          const res = await PS.api('POST', `/api/publish/${ep.id}/agent-dispatch`, { kind, revision_note: note });
+          applyPubRes(res);
+          if (res.job) watchPackJob(kind, res.job);
+          else {
+            PS.toast(`已追发修改意见到原 Orca「${PACK_KIND_UI[kind].label}」会话 ✓`, 'good');
+            PS.pages['pub-pack']();
+          }
+        } catch (err) {
+          PS.toast(err.message || '追发失败', 'warn');
+          btn.disabled = false;
+        }
+      });
+    }
   };
 
   // ==================== 发布 · 确认（#pub-confirm · 100% MIT 开源自研专用 Chrome 填表引擎） ====================

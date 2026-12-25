@@ -4,7 +4,7 @@
   const PS = window.PS;
 
   // ==================== 1. Apple 风格「系统」页（#settings / #system） ====================
-  PS.pages.settings = function () {
+  PS.pages.settings = function (sub) {
     const d = PS.S.daemon;
     const s = PS.S.settings;
     const active = PS.activePlats();
@@ -212,7 +212,7 @@
           </div>
         </div>
 
-        <div class="card stack">
+        <div class="card stack" id="cutAgentCard">
           <div class="card-h">
             <h3>独立剪辑 Agent（剪辑工作台专用）</h3>
             <span class="pill accent">${(s.cutAgentBackend && s.cutAgentBackend !== 'inherit') ? s.cutAgentBackend : '跟随全局'}</span>
@@ -232,20 +232,37 @@
           <div><label class="sub" style="display:block;margin-bottom:4px">剪辑 Agent 模型（留空则沿用所选引擎默认）</label><input type="text" id="cutModelIn" class="mono" value="${PS.esc(s.cutAgentModel || '')}" placeholder="如 claude-sonnet-4-5 / neon / 留空"></div>
           <div><label class="sub" style="display:block;margin-bottom:4px">自定义剪辑 CLI / Skill 命令（选「自定义命令」时生效）</label><input type="text" id="cutCmdIn" class="mono" value="${PS.esc(s.cutAgentCmd || '')}" placeholder="如 park-video-v2 --spec {worktable}"></div>
           <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
-            <div class="row" style="flex-wrap:wrap;gap:8px">
-              <b style="font-size:13.5px">🎬 视频剪辑提示词模板（Agent 全权剪辑默认自动填充，你只负责审核）</b>
-              <span class="grow"></span>
-              <button type="button" class="btn ghost s" id="resetCutPromptTplBtn">恢复默认模板</button>
-            </div>
-            <div class="sub" style="font-size:12px;line-height:1.5">
-              支持变量（点击快速插入）：
-              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{video_path}}">{{video_path}} 原片路径</button>
-              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{title}}">{{title}} 标题</button>
-              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{script_path}}">{{script_path}} 定稿路径</button>
-              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{output_path}}">{{output_path}} 成片路径</button>
-              <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{doc_path}}">{{doc_path}} 剪辑文档路径</button>
-            </div>
-            <textarea id="cutPromptTplIn" rows="6" style="font-size:13px;line-height:1.6" placeholder="配置你的视频剪辑提示词模板，用 {{video_path}} 代表当前选中的视频文件路径">${PS.esc(s.cutAgentPromptTemplate || '')}</textarea>
+            <details id="cutPromptTplDetails">
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;padding:8px 11px;border-radius:9px;background:var(--sunk);border:1px solid var(--line-soft)">🎬 视频剪辑提示词模板（默认已填好 · 点击展开查看 / 编辑）</summary>
+              <div class="stack tight" style="margin-top:10px">
+                <div class="row" style="flex-wrap:wrap;gap:8px">
+                  <span class="sub" style="font-size:12px">Agent 全权剪辑默认自动填充，你只负责审核</span>
+                  <span class="grow"></span>
+                  <button type="button" class="btn ghost s" id="resetCutPromptTplBtn">恢复默认模板</button>
+                </div>
+                <div class="sub" style="font-size:12px;line-height:1.5">
+                  支持变量（点击快速插入）：
+                  <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{video_path}}">{{video_path}} 原片路径</button>
+                  <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{title}}">{{title}} 标题</button>
+                  <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{script_path}}">{{script_path}} 定稿路径</button>
+                  <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{output_path}}">{{output_path}} 成片路径</button>
+                  <button type="button" class="pill" style="cursor:pointer;border:0" data-insert-var="{{doc_path}}">{{doc_path}} 剪辑文档路径</button>
+                </div>
+                <textarea id="cutPromptTplIn" rows="6" style="font-size:13px;line-height:1.6" placeholder="配置你的视频剪辑提示词模板，用 {{video_path}} 代表当前选中的视频文件路径">${PS.esc(s.cutAgentPromptTemplate || '')}</textarea>
+                ${Array.isArray(s.cutAgentPromptPresets) && s.cutAgentPromptPresets.length ? `
+                  <div class="stack tight" style="padding:10px 12px;border-radius:9px;background:var(--sunk)">
+                    <div class="row"><b style="font-size:12.5px">已保存的复现风格模板（${s.cutAgentPromptPresets.length} 套）</b><span class="sub" style="font-size:11.5px">可在剪辑页一键切换</span></div>
+                    ${s.cutAgentPromptPresets.map((pr, idx) => `
+                      <div class="row" style="gap:8px;padding-top:6px;border-top:1px solid var(--line-soft)">
+                        <div class="min0 grow"><b style="font-size:12.5px">${PS.esc(pr.name || `模板 ${idx + 1}`)}</b><div class="sub clip1" style="font-size:11.5px">${PS.esc((pr.prompt || '').slice(0, 90))}</div></div>
+                        <button type="button" class="btn s" data-apply-preset="${idx}">载入编辑</button>
+                        <button type="button" class="btn ghost s" data-del-preset="${idx}">删除</button>
+                      </div>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            </details>
             <div class="sys-2col">
               <div>
                 <label class="sub" style="display:block;margin-bottom:4px">默认派发通道（让任务后期在 Agent 里可见）</label>
@@ -263,18 +280,6 @@
                 </select>
               </div>
             </div>
-            ${Array.isArray(s.cutAgentPromptPresets) && s.cutAgentPromptPresets.length ? `
-              <div class="stack tight" style="padding:10px 12px;border-radius:9px;background:var(--sunk)">
-                <div class="row"><b style="font-size:12.5px">已保存的复现风格模板（${s.cutAgentPromptPresets.length} 套）</b><span class="sub" style="font-size:11.5px">可在剪辑页一键切换</span></div>
-                ${s.cutAgentPromptPresets.map((pr, idx) => `
-                  <div class="row" style="gap:8px;padding-top:6px;border-top:1px solid var(--line-soft)">
-                    <div class="min0 grow"><b style="font-size:12.5px">${PS.esc(pr.name || `模板 ${idx + 1}`)}</b><div class="sub clip1" style="font-size:11.5px">${PS.esc((pr.prompt || '').slice(0, 90))}</div></div>
-                    <button type="button" class="btn s" data-apply-preset="${idx}">载入编辑</button>
-                    <button type="button" class="btn ghost s" data-del-preset="${idx}">删除</button>
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
           </div>
           <div><label class="sub" style="display:block;margin-bottom:4px">本地语音转写引擎（仅「一键粗剪」模式使用；Agent 全权剪辑不做本机转写）</label>
             <select id="trEng"><option value="mlx-whisper" ${s.transcribeEngine === 'mlx-whisper' ? 'selected' : ''}>mlx-whisper（Apple Silicon 极速本机）</option><option value="faster-whisper" ${s.transcribeEngine === 'faster-whisper' ? 'selected' : ''}>faster-whisper（macOS / Windows 通用）</option></select>
@@ -286,6 +291,72 @@
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button class="btn s primary" id="saveAiCfg">保存 AI 与目录配置并重扫 Obsidian</button>
             <button class="btn s" id="btnCheckDeps">检查 / 一键安装依赖（FFmpeg · Whisper · yt-dlp）</button>
+          </div>
+        </div>
+
+        <div class="card stack" id="packAgentCard">
+          <div class="card-h">
+            <h3>发布包装 Agent（标题 · 封面 · 分平台文案）</h3>
+            <span class="pill accent">${(!s.packAgentBackend || s.packAgentBackend === 'inherit_cut') ? '跟随剪辑 Agent' : (s.packAgentBackend === 'inherit' ? '跟随全局' : s.packAgentBackend)}</span>
+          </div>
+          <div>
+            <label class="sub" style="display:block;margin-bottom:6px">默认继承「独立剪辑 Agent」引擎与模型，也可单独覆盖</label>
+            <div class="seg" style="flex-wrap:wrap">
+              <button class="${(!s.packAgentBackend || s.packAgentBackend === 'inherit_cut') ? 'on' : ''}" data-paib="inherit_cut">跟随剪辑 Agent</button>
+              <button class="${s.packAgentBackend === 'inherit' ? 'on' : ''}" data-paib="inherit">跟随全局</button>
+              <button class="${s.packAgentBackend === 'agy' ? 'on' : ''}" data-paib="agy">Antigravity</button>
+              <button class="${s.packAgentBackend === 'gemini' ? 'on' : ''}" data-paib="gemini">Gemini CLI</button>
+              <button class="${s.packAgentBackend === 'claude' ? 'on' : ''}" data-paib="claude">Claude Code</button>
+              <button class="${s.packAgentBackend === 'codex' ? 'on' : ''}" data-paib="codex">Codex</button>
+              <button class="${s.packAgentBackend === 'custom' ? 'on' : ''}" data-paib="custom">自定义命令</button>
+            </div>
+          </div>
+          <div class="sys-2col">
+            <div><label class="sub" style="display:block;margin-bottom:4px">模型覆盖（留空跟随剪辑 Agent）</label><input type="text" id="packModelIn" class="mono" value="${PS.esc(s.packAgentModel || '')}" placeholder="如 gemini-pro-orchestrator-neon / 留空"></div>
+            <div><label class="sub" style="display:block;margin-bottom:4px">自定义命令（选「自定义命令」时生效）</label><input type="text" id="packCmdIn" class="mono" value="${PS.esc(s.packAgentCmd || '')}" placeholder="留空跟随剪辑 Agent"></div>
+          </div>
+          <div class="sys-2col">
+            <div>
+              <label class="sub" style="display:block;margin-bottom:4px">默认派发通道</label>
+              <select id="packDispatchModeIn">
+                <option value="inherit_cut" ${(s.packAgentDispatchMode || 'inherit_cut') === 'inherit_cut' ? 'selected' : ''}>跟随剪辑 Agent（推荐）</option>
+                <option value="orca" ${s.packAgentDispatchMode === 'orca' ? 'selected' : ''}>Orca 新对话（可见）</option>
+                <option value="cli" ${s.packAgentDispatchMode === 'cli' ? 'selected' : ''}>本机持久化 Agent CLI</option>
+              </select>
+            </div>
+            <div>
+              <label class="sub" style="display:block;margin-bottom:4px">Orca 默认启动的 Agent</label>
+              <select id="packOrcaAgentIn">
+                <option value="inherit_cut" ${(s.packAgentOrcaAgent || 'inherit_cut') === 'inherit_cut' ? 'selected' : ''}>跟随剪辑 Agent</option>
+                <option value="antigravity" ${s.packAgentOrcaAgent === 'antigravity' ? 'selected' : ''}>Antigravity</option>
+                <option value="codex" ${s.packAgentOrcaAgent === 'codex' ? 'selected' : ''}>Codex</option>
+                <option value="dsh" ${s.packAgentOrcaAgent === 'dsh' ? 'selected' : ''}>DeepSeek Harness (dsh)</option>
+              </select>
+            </div>
+          </div>
+          <div style="border-top:1px solid var(--line-soft);padding-top:12px" class="stack tight">
+            <details id="packPromptTplDetails">
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;padding:8px 11px;border-radius:9px;background:var(--sunk);border:1px solid var(--line-soft)">📦 包装提示词模板（选标题 / 封面 / 文案 / 三合一 · 点击展开查看 / 编辑）</summary>
+              <div class="stack tight" style="margin-top:10px">
+                <div class="row" style="flex-wrap:wrap;gap:8px">
+                  <span class="sub" style="font-size:12px">默认不调用 Skill · 自主发挥</span>
+                  <span class="grow"></span>
+                  <button type="button" class="btn ghost s" id="resetPackPromptTplBtn">恢复当前默认</button>
+                </div>
+                <div class="seg" id="packTplTabs" style="flex-wrap:wrap">
+                  <button type="button" class="on" data-ptab="titles">① 选标题</button>
+                  <button type="button" data-ptab="covers">② 封面工坊</button>
+                  <button type="button" data-ptab="copy">③ 分平台文案</button>
+                  <button type="button" data-ptab="all">三合一</button>
+                </div>
+                <div class="sub" style="font-size:11.5px;line-height:1.5" id="packTplVars"></div>
+                <textarea id="packPromptTplIn" rows="6" style="font-size:12.5px;line-height:1.6"></textarea>
+                <div id="packPresetListBox"></div>
+              </div>
+            </details>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button class="btn s primary" id="savePackAiCfg">保存发布包装 Agent 配置</button>
           </div>
         </div>
 
@@ -558,6 +629,135 @@
       await PS.api('PUT', '/api/settings', { cutAgentBackend: s.cutAgentBackend }).catch(() => {});
       PS.save(); PS.pages.settings();
     });
+    main.querySelectorAll('[data-paib]').forEach(b => b.onclick = async () => {
+      s.packAgentBackend = b.dataset.paib;
+      await PS.api('PUT', '/api/settings', { packAgentBackend: s.packAgentBackend }).catch(() => {});
+      PS.save(); PS.pages.settings();
+    });
+
+    const DEFAULT_PACK_TPLS = {
+      titles: '{{video_path}}    这是我的成片视频地址\n当前暂定主题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n\n我想让你帮我为这条视频起 6 个高点击率、彼此角度完全不同的备选标题（每条附带点击动机、观众为什么会点、以及配套的封面大字），不要调用任何skill   完全用你自己的判断、你的审美、你对人性和短视频点击心理的理解来做   做完后，请你出一份详细的标题策略与复现文档，把你这次的切入角度、标题句式、用词习惯、反差/钩子是怎么设计的、封面大字是怎么和标题搭配的，尽量写得详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这个标题水准',
+      covers: '{{video_path}}    这是我的成片视频地址\n当前主标题 / 封面大字：{{cover_headline}}\n可选副标题 / 卖点标签：{{cover_subtitle}}\n封面输出目录：{{upload_dir}}\n\n我想让你帮我为这条视频设计并生成 3 个比例的高点击率封面（竖版 3:4/9:16、横版 4:3、16:9 横版），体现出你的审美   不要调用任何skill   完全用你自己的能力   你的审美  你的构图与配色想法来做   做好之后，请你出一份详细的封面设计文档，把你这次的选帧/人物处理逻辑、整体风格与配色、字体与排版比例、花字/装饰元素位置、光影与细节处理，帮我整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套封面风格出来',
+      copy: '{{video_path}}    这是我的成片视频地址\n当前主标题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n我想让你帮我为上面每个平台写出真正原生的标题、正文/简介和话题标签（英文平台写成地道英文独立内容，绝不生硬机翻或让英文纯文字/图文帖去提看中文视频），不要调用任何skill   完全用你自己的能力   你的语感和表达审美来做   写完之后，请你出一份详细的分平台文案策略与复现文档，把你对每个平台的语气定位、开头钩子、段落结构、互动/引导话术、话题标签选择规则整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出这套文案水准',
+      all: '{{video_path}}    这是我的成片视频地址\n当前暂定主题：{{title}}\n口播逐字稿 / 稿件参考：{{script_path}}\n封面大字参考：{{cover_headline}}  副标题参考：{{cover_subtitle}}\n封面输出目录：{{upload_dir}}\n当前已启用平台及语言/载体策略：\n{{platforms_summary}}\n\n我想让你把这条视频的发布包装三件事（① 6 个不同动机的备选标题 + ② 3 比例封面：3:4/9:16 竖、4:3 横、16:9 横 + ③ 上述各平台专属文案与标签）整体统筹起来一次性做完，保持视觉与文案风格高度统一，体现出你的审美   不要调用任何skill   完全用你自己的能力   你的审美  你的想法来做   全部完成后，请你出一份详细的发布包装复现文档，把你的整体创意主线、标题方法、封面设计参数（配色/字体/排版/选帧）、以及各平台文案规则整理成一份完整的文档，尽量写的详细一点   你写完后  我会尝试用其他视频  看看能不能稳定的复现出整套包装风格',
+    };
+    const PACK_CFG_KEYS = {
+      titles: 'packTitlesPromptTemplate',
+      covers: 'packCoversPromptTemplate',
+      copy: 'packCopyPromptTemplate',
+      all: 'packAllPromptTemplate',
+    };
+    const PACK_VARS_BY_TAB = {
+      titles: [['{{video_path}}', '成片路径'], ['{{title}}', '主题'], ['{{script_path}}', '口播原文'], ['{{doc_path}}', '文档路径']],
+      covers: [['{{video_path}}', '成片路径'], ['{{cover_headline}}', '封面大字'], ['{{cover_subtitle}}', '副标题'], ['{{upload_dir}}', '输出目录'], ['{{doc_path}}', '文档路径']],
+      copy: [['{{video_path}}', '成片路径'], ['{{title}}', '主题'], ['{{script_path}}', '口播原文'], ['{{platforms_summary}}', '平台策略'], ['{{doc_path}}', '文档路径']],
+      all: [['{{video_path}}', '成片路径'], ['{{title}}', '主题'], ['{{script_path}}', '口播原文'], ['{{cover_headline}}', '封面大字'], ['{{cover_subtitle}}', '副标题'], ['{{upload_dir}}', '输出目录'], ['{{platforms_summary}}', '平台策略'], ['{{doc_path}}', '文档路径']],
+    };
+    const packDraftMap = {
+      titles: String(s.packTitlesPromptTemplate || '').trim() || DEFAULT_PACK_TPLS.titles,
+      covers: String(s.packCoversPromptTemplate || '').trim() || DEFAULT_PACK_TPLS.covers,
+      copy: String(s.packCopyPromptTemplate || '').trim() || DEFAULT_PACK_TPLS.copy,
+      all: String(s.packAllPromptTemplate || '').trim() || DEFAULT_PACK_TPLS.all,
+    };
+    let activePackTab = 'titles';
+    const renderPackTplEditor = () => {
+      const ta = main.querySelector('#packPromptTplIn');
+      const vBox = main.querySelector('#packTplVars');
+      const pBox = main.querySelector('#packPresetListBox');
+      if (!ta || !vBox || !pBox) return;
+      ta.value = packDraftMap[activePackTab] || DEFAULT_PACK_TPLS[activePackTab];
+      vBox.innerHTML = '支持变量：' + PACK_VARS_BY_TAB[activePackTab].map(([v, lab]) => `<button type="button" class="pill" style="cursor:pointer;border:0;margin-left:4px" data-pinsert-var="${v}">${v} ${lab}</button>`).join('');
+      vBox.querySelectorAll('[data-pinsert-var]').forEach(vb => vb.onclick = () => {
+        const val = vb.dataset.pinsertVar || '';
+        const st = ta.selectionStart ?? ta.value.length;
+        const ed = ta.selectionEnd ?? ta.value.length;
+        ta.value = ta.value.slice(0, st) + val + ta.value.slice(ed);
+        packDraftMap[activePackTab] = ta.value;
+        ta.focus();
+        ta.selectionStart = ta.selectionEnd = st + val.length;
+      });
+      const presetsMap = (s.packPromptPresets && typeof s.packPromptPresets === 'object') ? s.packPromptPresets : {};
+      const list = Array.isArray(presetsMap[activePackTab]) ? presetsMap[activePackTab] : [];
+      pBox.innerHTML = list.length ? `
+        <div class="stack tight" style="padding:9px 11px;border-radius:9px;background:var(--sunk)">
+          <div class="row"><b style="font-size:12px">当前模块已保存的复现模板（${list.length} 套）</b></div>
+          ${list.map((pr, idx) => `
+            <div class="row" style="gap:6px;padding-top:5px;border-top:1px solid var(--line-soft)">
+              <div class="min0 grow"><b style="font-size:12px">${PS.esc(pr.name || `模板 ${idx + 1}`)}</b><div class="sub clip1" style="font-size:11px">${PS.esc((pr.prompt || '').slice(0, 80))}</div></div>
+              <button type="button" class="btn s" data-apply-ppreset="${idx}">载入</button>
+              <button type="button" class="btn ghost s" data-del-ppreset="${idx}">删除</button>
+            </div>
+          `).join('')}
+        </div>
+      ` : '';
+      pBox.querySelectorAll('[data-apply-ppreset]').forEach(pb => pb.onclick = () => {
+        const pr = list[+pb.dataset.applyPpreset];
+        if (pr) {
+          packDraftMap[activePackTab] = pr.prompt || '';
+          ta.value = packDraftMap[activePackTab];
+          PS.toast(`已载入模板「${pr.name}」（点下方保存设为默认）`, 'good');
+        }
+      });
+      pBox.querySelectorAll('[data-del-ppreset]').forEach(pb => pb.onclick = async () => {
+        const idx = +pb.dataset.delPpreset;
+        const nextMap = { titles: [], covers: [], copy: [], all: [], ...(s.packPromptPresets || {}) };
+        nextMap[activePackTab] = list.filter((_, i) => i !== idx);
+        s.packPromptPresets = nextMap;
+        await PS.api('PUT', '/api/settings', { packPromptPresets: nextMap }).catch(() => {});
+        PS.save();
+        PS.toast('已删除该复现模板', 'good');
+        renderPackTplEditor();
+      });
+    };
+    main.querySelector('#packPromptTplIn')?.addEventListener('input', e => { packDraftMap[activePackTab] = e.currentTarget.value; });
+    main.querySelectorAll('#packTplTabs [data-ptab]').forEach(tb => tb.onclick = () => {
+      main.querySelectorAll('#packTplTabs [data-ptab]').forEach(x => x.classList.remove('on'));
+      tb.classList.add('on');
+      activePackTab = tb.dataset.ptab;
+      renderPackTplEditor();
+    });
+    main.querySelector('#resetPackPromptTplBtn')?.addEventListener('click', () => {
+      packDraftMap[activePackTab] = DEFAULT_PACK_TPLS[activePackTab];
+      const ta = main.querySelector('#packPromptTplIn');
+      if (ta) ta.value = packDraftMap[activePackTab];
+      PS.toast('已恢复当前模块默认模板（记得点保存）', 'good');
+    });
+    renderPackTplEditor();
+
+    const collectPackCfgPatch = () => {
+      const ta = main.querySelector('#packPromptTplIn');
+      if (ta) packDraftMap[activePackTab] = ta.value;
+      s.packAgentModel = main.querySelector('#packModelIn')?.value?.trim() || '';
+      s.packAgentCmd = main.querySelector('#packCmdIn')?.value?.trim() || '';
+      s.packAgentDispatchMode = main.querySelector('#packDispatchModeIn')?.value || 'inherit_cut';
+      s.packAgentOrcaAgent = main.querySelector('#packOrcaAgentIn')?.value || 'inherit_cut';
+      s.packTitlesPromptTemplate = (packDraftMap.titles || '').trim() || DEFAULT_PACK_TPLS.titles;
+      s.packCoversPromptTemplate = (packDraftMap.covers || '').trim() || DEFAULT_PACK_TPLS.covers;
+      s.packCopyPromptTemplate = (packDraftMap.copy || '').trim() || DEFAULT_PACK_TPLS.copy;
+      s.packAllPromptTemplate = (packDraftMap.all || '').trim() || DEFAULT_PACK_TPLS.all;
+      return {
+        packAgentBackend: s.packAgentBackend || 'inherit_cut',
+        packAgentModel: s.packAgentModel,
+        packAgentCmd: s.packAgentCmd,
+        packAgentDispatchMode: s.packAgentDispatchMode,
+        packAgentOrcaAgent: s.packAgentOrcaAgent,
+        packTitlesPromptTemplate: s.packTitlesPromptTemplate,
+        packCoversPromptTemplate: s.packCoversPromptTemplate,
+        packCopyPromptTemplate: s.packCopyPromptTemplate,
+        packAllPromptTemplate: s.packAllPromptTemplate,
+      };
+    };
+    main.querySelector('#savePackAiCfg')?.addEventListener('click', async () => {
+      const patch = collectPackCfgPatch();
+      try {
+        await PS.api('PUT', '/api/settings', patch);
+        await PS.syncFromBackend();
+        PS.toast('发布包装 Agent 配置已写入 ~/.park-studio/config.yaml ✓', 'good');
+      } catch {
+        PS.toast('本地配置已保存', 'good');
+      }
+      PS.save(); PS.pages.settings();
+    });
     const API_PRESETS = {
       deepseek: { base: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
       openai: { base: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
@@ -648,6 +848,7 @@
       s.obsidianPath = main.querySelector('#obPath').value.trim();
       s.projectRoot = main.querySelector('#projRootIn').value.trim();
       s.transcribeEngine = main.querySelector('#trEng').value;
+      const packPatch = collectPackCfgPatch();
       try {
         await PS.api('PUT', '/api/settings', {
           aiBackend: s.aiBackend,
@@ -666,6 +867,7 @@
           obsidianPath: s.obsidianPath,
           projectRoot: s.projectRoot,
           transcribeEngine: s.transcribeEngine,
+          ...packPatch,
         });
         await PS.syncFromBackend();
         PS.toast('全局与独立剪辑 Agent 配置已写入 ~/.park-studio/config.yaml ✓', 'good');
@@ -734,6 +936,20 @@
     main.querySelector('#btnOnboardingTop')?.addEventListener('click', () => PS.openOnboarding(1));
     main.querySelector('#btnOnboarding')?.addEventListener('click', () => PS.openOnboarding(1));
     main.querySelector('#resetDemo')?.addEventListener('click', () => PS.resetDemo());
+
+    if (sub === 'pack-prompt') {
+      const det = main.querySelector('#packPromptTplDetails');
+      if (det) det.open = true;
+      setTimeout(() => {
+        document.getElementById('packAgentCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    } else if (sub === 'cut-prompt') {
+      const det = main.querySelector('#cutPromptTplDetails');
+      if (det) det.open = true;
+      setTimeout(() => {
+        document.getElementById('cutAgentCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
   };
   PS.pages.system = PS.pages.settings;
 

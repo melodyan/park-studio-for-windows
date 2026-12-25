@@ -641,17 +641,72 @@ def _resolve_orca_worktree(
     return "active"
 
 
-def _prepare_prompt_for_cli(prompt: str, *, prompt_file: Path | None, max_inline: int = 6000) -> str:
+def _prepare_prompt_for_cli(
+    prompt: str,
+    *,
+    prompt_file: Path | None,
+    max_inline: int = 6000,
+    task_hint: str = "",
+) -> str:
     """长提示词落盘到文件，仅传短指令指向该文件，彻底规避 Windows 32KB 命令行长度上限。"""
     if prompt_file is not None:
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(prompt, encoding="utf-8")
     if prompt_file is not None and len(prompt) > max_inline:
+        if task_hint.strip():
+            return f"请先完整读取文件 {prompt_file}，并严格按其中的全部要求{task_hint.strip()}。"
         return (
             f"请先完整读取文件 {prompt_file}，并严格按其中的全部要求完成本次视频剪辑、"
             "输出详细剪辑文档以及完成后自动回调 Park Studio。"
         )
     return prompt
+
+
+def resolve_pack_agent_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """解析发布包装 Agent（标题/封面/文案）的生效配置，默认继承独立剪辑 Agent（cutAgent*）。"""
+    cfg = cfg or config.load_config()
+    raw_pack_backend = str(cfg.get("packAgentBackend") or "inherit_cut").strip().lower()
+    if raw_pack_backend in ("", "inherit_cut"):
+        cut_backend = str(cfg.get("cutAgentBackend") or "inherit").strip().lower()
+        eff_cut_backend = cut_backend
+        eff_model = str(cfg.get("packAgentModel") or cfg.get("cutAgentModel") or "").strip()
+        eff_cmd = str(cfg.get("packAgentCmd") or cfg.get("cutAgentCmd") or "").strip()
+        if cut_backend in ("", "inherit") and not eff_model:
+            orca_model = str(cfg.get("aiModel") or "").strip()
+        else:
+            orca_model = eff_model
+    else:
+        eff_cut_backend = raw_pack_backend
+        eff_model = str(cfg.get("packAgentModel") or "").strip()
+        eff_cmd = str(cfg.get("packAgentCmd") or "").strip()
+        orca_model = eff_model or (str(cfg.get("aiModel") or "").strip() if raw_pack_backend == "inherit" else "")
+
+    raw_dm = str(cfg.get("packAgentDispatchMode") or "inherit_cut").strip().lower()
+    dm = str(cfg.get("cutAgentDispatchMode") or "orca").strip().lower() if raw_dm in ("", "inherit_cut") else raw_dm
+    if dm not in ("orca", "cli"):
+        dm = "orca"
+
+    raw_oa = str(cfg.get("packAgentOrcaAgent") or "inherit_cut").strip()
+    oa = (str(cfg.get("cutAgentOrcaAgent") or "antigravity").strip() or "antigravity") if raw_oa in ("", "inherit_cut") else raw_oa
+
+    orca_worktree = str(cfg.get("packAgentOrcaWorktree") or cfg.get("cutAgentOrcaWorktree") or "").strip()
+    resolved_backend = str(cfg.get("aiBackend") or "agy").strip().lower() if eff_cut_backend in ("", "inherit") else eff_cut_backend
+    effective_cfg = {
+        **cfg,
+        "cutAgentBackend": eff_cut_backend,
+        "cutAgentModel": eff_model,
+        "cutAgentCmd": eff_cmd,
+    }
+    return {
+        "backend": resolved_backend,
+        "cutBackendKey": eff_cut_backend,
+        "model": orca_model,
+        "cmd": eff_cmd,
+        "dispatchMode": dm,
+        "orcaAgent": oa,
+        "orcaWorktree": orca_worktree,
+        "effectiveCfg": effective_cfg,
+    }
 
 
 def launch_orca_agent_session(
@@ -663,6 +718,7 @@ def launch_orca_agent_session(
     worktree: str = "",
     focus: bool = True,
     prompt_file: Path | None = None,
+    task_hint: str = "",
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
     """在 Orca 中拉起一个真实可见的持久化 Chat 对话会话并自动提交剪辑提示词。"""
@@ -672,7 +728,7 @@ def launch_orca_agent_session(
     orca_exe = orca_bin or "orca"
     ag = (agent or "antigravity").strip() or "antigravity"
     wt = _resolve_orca_worktree(orca_exe, cwd, preferred=worktree, runner=runner)
-    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000, task_hint=task_hint)
 
     argv = [
         orca_exe, "agent", "launch",
@@ -727,6 +783,7 @@ def send_orca_agent_message(
     prompt: str,
     *,
     prompt_file: Path | None = None,
+    task_hint: str = "",
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
     """向已创建的 Orca 剪辑会话追发修改意见，复用同一条可见对话上下文。"""
@@ -737,7 +794,7 @@ def send_orca_agent_message(
     if not orca_bin and runner is subprocess.run:
         raise AIError("本机未检测到 Orca CLI")
     orca_exe = orca_bin or "orca"
-    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000, task_hint=task_hint)
     argv = [orca_exe, "agent", "send", sid, effective_prompt, "--json"]
     done = _exec_cli(runner, argv, label="Orca Agent 追发消息", timeout=30, env=_env())
     if done.returncode != 0:
@@ -798,6 +855,7 @@ def run_agent_cut_persistent(
     extra_dirs: list[Path] | None = None,
     resume_id: str = "",
     prompt_file: Path | None = None,
+    task_hint: str = "",
     cfg: dict[str, Any] | None = None,
     timeout: int = 900,
     runner: Any = subprocess.run,
@@ -827,7 +885,7 @@ def run_agent_cut_persistent(
 
     env = _env()
     rid = (resume_id or "").strip()
-    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000)
+    effective_prompt = _prepare_prompt_for_cli(prompt, prompt_file=prompt_file, max_inline=6000, task_hint=task_hint)
 
     if cut_backend == "custom":
         cmd_tpl = str(cfg.get("cutAgentCmd") or "").strip()

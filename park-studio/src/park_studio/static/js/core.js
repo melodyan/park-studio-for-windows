@@ -1214,7 +1214,7 @@
           PS.route();
         }
       };
-      ['item_started', 'titles_ready', 'decisions_applied', 'editroom_handoff', 'agent_cut_done', 'package_ready', 'publish_ready', 'stage_changed', 'inbox_updated'].forEach(t => {
+      ['item_started', 'titles_ready', 'decisions_applied', 'editroom_handoff', 'agent_cut_done', 'agent_publish_done', 'package_ready', 'publish_ready', 'stage_changed', 'inbox_updated'].forEach(t => {
         liveES.addEventListener(t, onAgentEvent);
       });
       liveES.onerror = () => { PS.liveConnected = false; };

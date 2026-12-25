@@ -217,6 +217,37 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "studio_get_publish_brief",
+        "description": "获取指定期次「发布包装 Agent（标题 / 封面 / 分平台文案 / 三合一）」任务包与目标落盘路径。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episode_id": {"type": "integer", "description": "发布期次 ID（publish_episodes.id）"},
+                "kind": {"type": "string", "enum": ["titles", "covers", "copy", "all"], "default": "titles", "description": "任务类型：titles(选标题) / covers(封面工坊) / copy(分平台文案) / all(三合一)"},
+            },
+            "required": ["episode_id"],
+        },
+    },
+    {
+        "name": "studio_complete_agent_publish",
+        "description": "发布包装 Agent 完成后调用此工具验收并自动入库（标题候选 / 3 比例封面 / 分平台文案与 文案.txt / 复现文档）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episode_id": {"type": "integer", "description": "发布期次 ID（publish_episodes.id）"},
+                "kind": {"type": "string", "enum": ["titles", "covers", "copy", "all"], "default": "titles", "description": "任务类型：titles / covers / copy / all"},
+                "result_path": {"type": "string", "description": "可选：回执 JSON 文件绝对路径（留空自动扫描 analysis/）"},
+                "doc_path": {"type": "string", "description": "可选：详细复现文档 Markdown 绝对路径"},
+                "cover_v_path": {"type": "string", "description": "可选：竖封面路径"},
+                "cover_h_path": {"type": "string", "description": "可选：4:3 横封面路径"},
+                "cover_169_path": {"type": "string", "description": "可选：16:9 横封面路径"},
+                "summary": {"type": "string", "description": "可选：一句话摘要"},
+                "payload": {"type": "object", "description": "可选：直接内联提交的 JSON 结果（candidates / platforms 等）"},
+            },
+            "required": ["episode_id", "kind"],
+        },
+    },
+    {
         "name": "studio_commit_cli_publish",
         "description": "仅在向用户展示最终视频文件、自定义封面、完整标题/话题与可见范围并获得用户明确确认后，通过平台官方 CLI（如 douyin-open-cli）执行官方上传视频+封面+投稿。",
         "inputSchema": {
@@ -347,6 +378,24 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, base_url: st
             "final_transcript": a.get("final_transcript", ""),
             "summary": a.get("summary", ""),
         }, base_url=base_url, timeout=180.0)
+    if name == "studio_get_publish_brief":
+        ep_id = int(a.get("episode_id"))
+        kind = str(a.get("kind") or "titles").strip().lower()
+        return _call_backend("GET", f"/api/publish/{ep_id}/agent-brief?kind={kind}", base_url=base_url, timeout=20.0)
+    if name == "studio_complete_agent_publish":
+        ep_id = int(a.get("episode_id"))
+        body: dict[str, Any] = {
+            "kind": str(a.get("kind") or "titles").strip().lower(),
+            "result_path": a.get("result_path", ""),
+            "doc_path": a.get("doc_path", ""),
+            "cover_v_path": a.get("cover_v_path", ""),
+            "cover_h_path": a.get("cover_h_path", ""),
+            "cover_169_path": a.get("cover_169_path", ""),
+            "summary": a.get("summary", ""),
+        }
+        if isinstance(a.get("payload"), dict):
+            body["payload"] = a["payload"]
+        return _call_backend("POST", f"/api/publish/{ep_id}/agent-complete", body, base_url=base_url, timeout=180.0)
     if name == "studio_commit_cli_publish":
         st = _call_backend("GET", "/api/workflow/status", base_url=base_url, timeout=20.0)
         ep_id = (st.get("activeItem") or {}).get("episodeId")
